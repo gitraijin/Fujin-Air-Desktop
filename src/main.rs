@@ -19,6 +19,8 @@ mod fonts;
 mod groups;
 mod i18n;
 mod icons;
+mod people;
+mod tray;
 mod kinetic;
 mod marquee;
 mod media;
@@ -65,24 +67,33 @@ pub fn main() -> iced::Result {
     // First: everything logged from here on shows in the console (F12).
     console::init();
     fonts::use_bitmap_emoji();
-    let icon = iced::window::icon::from_file_data(ICON_PNG, None).ok();
-    iced::application(App::boot, App::update, App::view)
-        .title(App::title)
+    // A daemon, not a one-window application: the window can close while
+    // Fujin Air keeps running in the tray (Wayland cannot hide windows).
+    iced::daemon(App::boot, App::step, App::view_window)
+        .title(|app: &App, _: iced::window::Id| app.title())
         .subscription(App::subscription)
-        .theme(App::theme)
-        .scale_factor(App::scale_factor)
+        .theme(|app: &App, _: iced::window::Id| app.theme())
+        .scale_factor(|app: &App, _: iced::window::Id| app.scale_factor())
         .font(include_bytes!("../assets/fonts/Manrope_400Regular.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Manrope_600SemiBold.ttf").as_slice())
         // Bold (Markdown **bold** and titles in the reading view).
         .font(include_bytes!("../assets/fonts/Manrope_700Bold.ttf").as_slice())
         .default_font(style::MANROPE)
-        .window(iced::window::Settings {
-            size: iced::Size::new(1280.0, 800.0),
-            min_size: Some(iced::Size::new(900.0, 560.0)),
-            icon,
-            ..iced::window::Settings::default()
-        })
         .run()
+}
+
+/// The main window. Its app id matches fujin-air.desktop, so GNOME shows the
+/// right icon and name in the dock.
+fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: iced::Size::new(1280.0, 800.0),
+        min_size: Some(iced::Size::new(900.0, 560.0)),
+        icon: iced::window::icon::from_file_data(ICON_PNG, None).ok(),
+        exit_on_close_request: false,
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::settings::PlatformSpecific { application_id: "fujin-air".into(), ..Default::default() },
+        ..iced::window::Settings::default()
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -148,6 +159,17 @@ struct App {
     confirm_delete: Option<EventId>,
 
     profiles: HashMap<PublicKey, Metadata>,
+    people: people::PeopleState,
+    /// The main window, while it is open.
+    window: Option<iced::window::Id>,
+    /// A tray icon is showing (a tray host answered).
+    tray_ready: bool,
+    /// What the tray shows now (sent again only when it changes).
+    tray_shown: Option<tray::TrayState>,
+    /// "Still running in the tray" was said once this run.
+    tray_told: bool,
+    /// Started with --hidden or "start in the tray": no window until asked.
+    start_hidden: bool,
     wanted: HashSet<PublicKey>,
     asked: HashSet<PublicKey>,
 
@@ -419,6 +441,15 @@ enum GroupField {
     PrivateList,
 }
 
+/// Switches on the "Tray & start" settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraySetting {
+    Icon,
+    CloseToTray,
+    StartHidden,
+    Autostart,
+}
+
 /// Pages of the settings window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -436,6 +467,8 @@ enum SettingsTab {
     Language,
     /// My keys: npub, nsec backup.
     Keys,
+    /// Tray icon, closing to the tray, starting with the computer.
+    Desktop,
 }
 
 /// Fields of the profile editor (the long "about" text lives in `App::about_editor`).
@@ -710,6 +743,16 @@ enum Message {
     SetGifsMove(bool),
     WindowFocus(bool),
     Ui(ui::UiMsg),
+    People(people::PeopleMsg),
+    Tray(tray::TrayEvent),
+    WindowOpened(iced::window::Id),
+    CloseRequested(iced::window::Id),
+    WindowClosed(iced::window::Id),
+    SetTray(TraySetting, bool),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    MenuEntry,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    MenuEntryDone(Result<bool, String>),
     Call(call_ui::CallMsg),
     Media(media_ui::MediaMsg),
     Console(console::ConsoleMsg),
@@ -759,8 +802,19 @@ impl App {
             Some(saved) => app.login_saved(saved),
             None => Task::none(),
         };
-        // The real window size (a maximised window never sends "resized").
-        let size = iced::window::latest().and_then(iced::window::size).map(Message::WindowSize);
+        // The window, unless we start in the tray. The tray decides later
+        // whether hiding works at all (Ready(false) opens the window).
+        app.start_hidden = !app.settings.tray_off && (app.settings.start_hidden || std::env::args().any(|a| a == tray::HIDDEN_FLAG));
+        let size = if app.start_hidden { Task::none() } else { app.open_window() };
+        if !app.settings.tray_off {
+            tray::start(app.tray_state());
+        }
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        std::thread::spawn(|| {
+            if let Err(e) = tray::ensure_menu_entry(false) {
+                console::warn("desktop", format!("menu entry: {e}"));
+            }
+        });
         // Test hook: play this file or link at start (floating video tests).
         let play = match std::env::var("FUJIN_PLAY") {
             Ok(url) => Task::done(Message::Media(media_ui::MediaMsg::Play(player::Track { url, title: "Test video".into(), artist: None, artwork: None, live: None }))),
@@ -774,6 +828,132 @@ impl App {
             Task::none()
         };
         (app, Task::batch([task, size, play, look]))
+    }
+
+    /* -------------------------------------------------------------- */
+    /* Window and tray                                                 */
+    /* -------------------------------------------------------------- */
+
+    /// Opens the main window (again); its size arrives with "opened".
+    fn open_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.window {
+            return Task::batch([iced::window::minimize(id, false), iced::window::gain_focus(id)]);
+        }
+        let (id, open) = iced::window::open(window_settings());
+        self.window = Some(id);
+        self.window_focused = true;
+        open.map(Message::WindowOpened)
+    }
+
+    /// Ends the app (tray and calls too).
+    fn quit(&mut self) -> Task<Message> {
+        tray::stop();
+        player::stop();
+        iced::exit()
+    }
+
+    /// What the tray menu shows now.
+    fn tray_state(&self) -> tray::TrayState {
+        let unread = if self.session.is_some() {
+            self.saved.iter().map(|g| self.unread(g).0).sum::<usize>() + self.dm_unread_total()
+        } else {
+            0
+        };
+        let tooltip = match unread {
+            0 => "Fujin Air".to_string(),
+            n => format!("Fujin Air · {n} {}", tr("unread", "ungelesen")),
+        };
+        tray::TrayState {
+            window_open: self.window.is_some(),
+            unread,
+            tooltip,
+            presence: self.settings.presence.clone(),
+            can_sign: self.can_sign(),
+            notifications: !self.settings.notifications_off,
+            labels: tray::Labels {
+                show: tr("Open Fujin Air", "Fujin Air öffnen").into(),
+                hide: tr("Hide window", "Fenster ausblenden").into(),
+                status: tr("Status", "Status").into(),
+                presences: tray::PRESENCES.map(|p| format!("{} {}", media_ui::presence_dot(Some(p)), media_ui::presence_label(Some(p)))),
+                notifications: tr("Notifications", "Benachrichtigungen").into(),
+                settings: tr("Settings…", "Einstellungen …").into(),
+                quit: tr("Quit Fujin Air", "Fujin Air beenden").into(),
+            },
+        }
+    }
+
+    /// Sends the tray what changed.
+    fn sync_tray(&mut self) {
+        if !self.tray_ready {
+            return;
+        }
+        let st = self.tray_state();
+        if self.tray_shown.as_ref() != Some(&st) {
+            tray::set(st.clone());
+            self.tray_shown = Some(st);
+        }
+    }
+
+    fn on_tray(&mut self, e: tray::TrayEvent) -> Task<Message> {
+        use tray::TrayEvent as T;
+        match e {
+            T::Ready(ok) => {
+                self.tray_ready = ok && !self.settings.tray_off;
+                self.tray_shown = None;
+                // Without a tray there is no way back to a hidden window.
+                if !ok && self.window.is_none() {
+                    self.start_hidden = false;
+                    return self.open_window();
+                }
+            }
+            T::Toggle => match self.window {
+                Some(id) if self.window_focused || !cfg!(windows) => {
+                    self.window = None;
+                    self.window_focused = false;
+                    return iced::window::close(id);
+                }
+                _ => return self.open_window(),
+            },
+            T::Show => return self.open_window(),
+            T::Settings => {
+                let open = self.open_window();
+                let page = if self.session.is_some() {
+                    let open = self.update(Message::OpenSettings);
+                    Task::batch([open, self.update(Message::SettingsTab(SettingsTab::Desktop))])
+                } else {
+                    Task::none()
+                };
+                return Task::batch([open, page]);
+            }
+            T::Presence(p) => return self.update(Message::Media(media_ui::MediaMsg::SetPresence(p))),
+            T::Notifications(on) => return self.update(Message::SetNotifications(on)),
+            T::Quit => return self.quit(),
+        }
+        Task::none()
+    }
+
+    fn set_tray(&mut self, what: TraySetting, on: bool) -> Task<Message> {
+        match what {
+            TraySetting::Icon => {
+                self.settings.tray_off = !on;
+                if on {
+                    tray::start(self.tray_state());
+                } else {
+                    tray::stop();
+                    self.tray_ready = false;
+                    self.tray_shown = None;
+                }
+            }
+            TraySetting::CloseToTray => self.settings.close_quits = !on,
+            TraySetting::StartHidden => self.settings.start_hidden = on,
+            TraySetting::Autostart => {
+                if let Err(e) = tray::set_autostart(on) {
+                    self.toast = Some((e, std::time::Instant::now()));
+                }
+            }
+        }
+        store::save_settings(&self.settings);
+        Task::none()
     }
 
     /// Logs in with a saved account (nsec/npub at once, a signer app by asking it).
@@ -869,6 +1049,12 @@ impl App {
                 _ => None,
             }
         });
+        let always = Subscription::batch([
+            always,
+            Subscription::run(tray::events).map(Message::Tray),
+            iced::window::close_requests().map(Message::CloseRequested),
+            iced::window::close_events().map(Message::WindowClosed),
+        ]);
         let always = if self.zoom_toast.is_some() || self.toast.is_some() {
             Subscription::batch([always, iced::time::every(Duration::from_millis(300)).map(|_| Message::ToastTick)])
         } else {
@@ -1559,6 +1745,13 @@ impl App {
             self.float_shown(),
             self.picker.as_ref().map(std::mem::discriminant),
         )
+    }
+
+    /// One step of the app: the update, then the tray catches up.
+    fn step(&mut self, message: Message) -> Task<Message> {
+        let task = self.update(message);
+        self.sync_tray();
+        task
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -2383,6 +2576,7 @@ impl App {
                 }
             }
             Message::Ui(m) => return self.update_ui(m),
+            Message::People(m) => return self.update_people(m),
             Message::Call(m) => return self.update_call(m),
             Message::Media(m) => return self.update_media(m),
             Message::Console(m) => return self.update_console(m),
@@ -3300,6 +3494,47 @@ impl App {
             }
             Message::ShowFiltered(on) => self.show_filtered = on,
             Message::WindowFocus(on) => self.window_focused = on,
+            Message::Tray(e) => return self.on_tray(e),
+            Message::WindowOpened(id) => {
+                self.window = Some(id);
+                return iced::window::gain_focus(id);
+            }
+            Message::CloseRequested(id) => {
+                if self.tray_ready && !self.settings.close_quits && !self.settings.tray_off {
+                    let first = !self.tray_told;
+                    self.tray_told = true;
+                    self.window = None;
+                    self.window_focused = false;
+                    let close = iced::window::close(id);
+                    if first {
+                        let hint = Task::future(media::notify("Fujin Air".into(), tr("Still running in the tray. Quit from the tray menu.", "Läuft im Tray weiter. Beenden über das Tray-Menü.").into())).discard();
+                        return Task::batch([close, hint]);
+                    }
+                    return close;
+                }
+                return self.quit();
+            }
+            Message::WindowClosed(id) => {
+                if self.window == Some(id) {
+                    self.window = None;
+                    self.window_focused = false;
+                }
+            }
+            Message::SetTray(what, on) => return self.set_tray(what, on),
+            Message::MenuEntry => {
+                #[cfg(target_os = "linux")]
+                return Task::perform(
+                    async { tokio::task::spawn_blocking(|| tray::ensure_menu_entry(true)).await.map_err(|e| e.to_string()).and_then(|r| r) },
+                    Message::MenuEntryDone,
+                );
+            }
+            Message::MenuEntryDone(r) => {
+                let msg = match r {
+                    Ok(_) => tr("Fujin Air is in the app menu now.", "Fujin Air ist jetzt im App-Menü.").to_string(),
+                    Err(e) => e,
+                };
+                self.toast = Some((msg, std::time::Instant::now()));
+            }
             Message::SetGifsMove(on) => {
                 self.settings.gifs_still = !on;
                 store::save_settings(&self.settings);
@@ -3613,6 +3848,11 @@ impl App {
     /* -------------------------------------------------------------- */
 
     /// The view; with FUJIN_PROFILE set, the average build time goes to stderr.
+    /// The daemon's view: there is only the main window.
+    fn view_window(&self, _: iced::window::Id) -> Element<'_, Message> {
+        self.view()
+    }
+
     fn view(&self) -> Element<'_, Message> {
         static PROFILE: OnceLock<bool> = OnceLock::new();
         if !*PROFILE.get_or_init(|| std::env::var("FUJIN_PROFILE").is_ok()) {
@@ -5765,6 +6005,7 @@ impl App {
             (SettingsTab::Language, "🌐", tr("Language & translation", "Sprache & Übersetzung")),
             (SettingsTab::Pictures, "🖼", tr("Media", "Medien")),
             (SettingsTab::Notifications, "🔔", tr("Notifications", "Benachrichtigungen")),
+            (SettingsTab::Desktop, "🖥", tr("Tray & start", "Tray & Start")),
             (SettingsTab::Voice, "🎙", tr("Voice & audio", "Sprache & Audio")),
             (SettingsTab::Muted, "🔇", tr("Muted", "Stummgeschaltet")),
             (SettingsTab::Filter, "🛡", tr("Spam filter", "Spam-Filter")),
@@ -5790,6 +6031,7 @@ impl App {
             SettingsTab::Look => self.settings_look(),
             SettingsTab::Language => self.settings_language(),
             SettingsTab::Notifications => self.settings_notifications(),
+            SettingsTab::Desktop => self.settings_desktop(),
             SettingsTab::Filter => self.settings_filter(),
             SettingsTab::Pictures => self.settings_pictures(),
             SettingsTab::Account => self.settings_account(),
@@ -6106,6 +6348,58 @@ impl App {
         ]
         .spacing(12)
         .into()
+    }
+
+    fn settings_desktop(&self) -> Element<'_, Message> {
+        let check = |on: bool, label: &'static str, what: TraySetting, enabled: bool| -> Element<'_, Message> {
+            let mut c = iced::widget::checkbox(on).label(label).size(16).text_size(13);
+            if enabled {
+                c = c.on_toggle(move |v| Message::SetTray(what, v));
+            }
+            c.into()
+        };
+        let tray_on = !self.settings.tray_off;
+        let mut col = column![
+            settings_heading(tr("Tray", "Tray")),
+            check(tray_on, tr("Show Fujin Air in the tray (system tray / notification area)", "Fujin Air im Tray zeigen (Infobereich)"), TraySetting::Icon, true),
+            check(
+                tray_on && !self.settings.close_quits,
+                tr("Closing the window keeps Fujin Air running in the tray", "Fenster schließen lässt Fujin Air im Tray weiterlaufen"),
+                TraySetting::CloseToTray,
+                tray_on,
+            ),
+            check(tray_on && self.settings.start_hidden, tr("Start in the tray, without a window", "Im Tray starten, ohne Fenster"), TraySetting::StartHidden, tray_on),
+        ]
+        .spacing(12);
+        let status = if !tray_on {
+            tr("The tray icon is off: closing the window quits Fujin Air.", "Das Tray-Symbol ist aus: Fenster schließen beendet Fujin Air.")
+        } else if self.tray_ready {
+            tr("✓ The tray icon is showing.", "✓ Das Tray-Symbol wird angezeigt.")
+        } else if tray::is_gnome() {
+            tr(
+                "GNOME shows tray icons only with the AppIndicator extension. On Fedora: sudo dnf install gnome-shell-extension-appindicator, log out and in again, then switch on \"AppIndicator and KStatusNotifierItem Support\" in the Extensions app. Until then closing the window quits Fujin Air.",
+                "GNOME zeigt Tray-Symbole nur mit der AppIndicator-Erweiterung. Unter Fedora: sudo dnf install gnome-shell-extension-appindicator, ab- und wieder anmelden, dann in der App „Erweiterungen“ „AppIndicator and KStatusNotifierItem Support“ einschalten. Bis dahin beendet Fenster schließen Fujin Air.",
+            )
+        } else {
+            tr(
+                "No tray found on this desktop: closing the window quits Fujin Air.",
+                "Kein Tray auf diesem Desktop gefunden: Fenster schließen beendet Fujin Air.",
+            )
+        };
+        col = col.push(settings_hint(status));
+        col = col.push(settings_heading(tr("Start", "Start")));
+        col = col.push(check(tray::autostart_on(), tr("Start Fujin Air when I log in", "Fujin Air beim Anmelden starten"), TraySetting::Autostart, true));
+        col = col.push(settings_hint(tr("It starts in the tray when the tray icon is on.", "Es startet im Tray, wenn das Tray-Symbol an ist.")));
+        #[cfg(target_os = "linux")]
+        {
+            col = col.push(settings_heading(tr("App menu", "App-Menü")));
+            col = col.push(settings_hint(tr(
+                "Fujin Air puts itself with its icon into the app menu (GNOME: Activities and the dock). Missing or wrong? Write it again:",
+                "Fujin Air trägt sich mit Symbol ins App-Menü ein (GNOME: Aktivitäten und Dock). Fehlt es oder stimmt es nicht? Neu eintragen:",
+            )));
+            col = col.push(button(text(tr("Add to the app menu", "Ins App-Menü eintragen")).size(13)).padding([6, 12]).style(style::ghost_box).on_press(Message::MenuEntry));
+        }
+        col.into()
     }
 
     fn settings_filter(&self) -> Element<'_, Message> {

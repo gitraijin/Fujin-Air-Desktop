@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the Windows .exe on Linux (MinGW cross build), into dist/.
+# Builds the Windows .exe on Linux (MinGW cross build), into dist/: WITHOUT
+# calls (no sound). Releases: scripts/build-windows-msvc.sh (on whendy, with calls).
 #   once: sudo dnf install mingw64-gcc mingw64-gcc-c++ mingw64-winpthreads-static
 #         rustup target add x86_64-pc-windows-gnu
 set -euo pipefail

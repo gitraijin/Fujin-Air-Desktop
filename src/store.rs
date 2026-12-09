@@ -186,6 +186,15 @@ pub struct Settings {
     pub translate_server: Option<String>,
     #[serde(default)]
     pub translate_key: Option<String>,
+    /// No icon in the tray (closing the window then quits).
+    #[serde(default)]
+    pub tray_off: bool,
+    /// Closing the window quits even when the tray icon is there.
+    #[serde(default)]
+    pub close_quits: bool,
+    /// Start without a window, only in the tray.
+    #[serde(default)]
+    pub start_hidden: bool,
 }
 
 fn default_live_chat_width() -> f32 {

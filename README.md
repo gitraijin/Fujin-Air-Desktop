@@ -21,8 +21,18 @@ checksums are in the PGP-signed `SHA256SUMS`).
 - **Live and music:** NIP-53 streams with live chat, music and podcasts, one
   player for the whole app with a movable video window (GStreamer).
   Videos in a thread play muted by themselves.
+- **People:** find anyone by name (NIP-50 search relays), npub/nprofile or
+  NIP-05 address (name@domain, checked addresses get a ✓): "People" tab on
+  the home page and the search above your friends.
 - **Accounts:** nsec, read-only npub, or a signer app (NIP-46: QR code or
   bunker:// link); several accounts; status (NIP-38).
+- **Tray:** closing the window keeps Fujin Air running in the tray (menu:
+  open/hide, status, notifications, settings, quit), start in the tray, start
+  at login; switch it in Settings > Tray & start. On Linux it is a
+  StatusNotifierItem: KDE, Cinnamon, XFCE and others show it, GNOME needs the
+  AppIndicator extension (Fedora: `sudo dnf install
+  gnome-shell-extension-appindicator`, log out and in, switch it on in
+  Extensions). Without a tray, closing the window quits as before.
 - **More:** 18 themes, zoom, 10 languages, translation through your own
   LibreTranslate, a snipping tool with drawing, Blossom uploads,
   notifications, and a console (F12) with live logs, commands and add-ons.
@@ -51,7 +61,8 @@ sudo apt install libgstreamer1.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugin
 ```
 
 `install.sh` in the archive puts the app, its icon and a menu entry into
-`~/.local`.
+`~/.local`. Started without it, the app adds its own menu entry and icon to
+`~/.local/share` (GNOME: Activities and the dock).
 
 ## Build
 
@@ -67,10 +78,15 @@ media: `cargo run --release --no-default-features`.
 
 ## Windows
 
-Built on Linux with MinGW (no Visual Studio needed): `scripts/build-windows.sh`
-puts `fujin-air-<version>-<commit>-windows-x64.exe` into `dist/`. Only Windows'
-own DLLs are needed. On machines without a working GPU driver (some VMs),
-start it with `ICED_BACKEND=tiny-skia` for software rendering.
+Releases are built with MSVC on a Windows machine, because the prebuilt
+libwebrtc for calls exists only for MSVC: `scripts/build-windows-msvc.sh`
+(copies the sources to the build machine, builds with `--features calls`,
+fetches `fujin-air-<version>-<commit>-windows-x64.exe` into `dist/`). The
+C runtime is linked statically (`.cargo/config.toml`), so only Windows' own
+DLLs are needed. The live/music player (GStreamer) is not in the Windows
+build yet. A quick build without calls (no sound) works on Linux with MinGW:
+`scripts/build-windows.sh`. On machines without a working GPU driver (some
+VMs), start it with `ICED_BACKEND=tiny-skia` for software rendering.
 
 ## Testing without public relays
 

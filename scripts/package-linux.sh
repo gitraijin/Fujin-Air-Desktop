@@ -25,7 +25,7 @@ Exec=fujin-air-desktop
 Icon=fujin-air
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
-StartupWMClass=fujin-air-desktop
+StartupWMClass=fujin-air
 DESKTOP
 cat > "$work/$name/install.sh" <<'INSTALL'
 #!/bin/sh
@@ -34,7 +34,7 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 bin="$HOME/.local/bin"; apps="$HOME/.local/share/applications"; icons="$HOME/.local/share/icons/hicolor/512x512/apps"
 if [ "$1" = "--remove" ]; then
-  rm -f "$bin/fujin-air-desktop" "$apps/fujin-air.desktop" "$icons/fujin-air.png"
+  rm -f "$bin/fujin-air-desktop" "$apps/fujin-air.desktop" "$icons/fujin-air.png" "$HOME/.config/autostart/fujin-air.desktop"
   echo "Fujin Air removed (settings stay in ~/.config/fujin-air)."
   exit 0
 fi

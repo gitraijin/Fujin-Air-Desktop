@@ -1208,6 +1208,81 @@ pub async fn search_gifs(query: String) -> Result<Vec<GifHit>, String> {
     Ok(out)
 }
 
+/* ------------------------------------------------------------------ */
+/* People search                                                       */
+/* ------------------------------------------------------------------ */
+
+/// Relays that answer NIP-50 searches for profiles (kind 0), fastest first.
+pub const PEOPLE_SEARCH_RELAYS: [&str; 3] = ["wss://relay.ditto.pub", "wss://nostr.wine", "wss://search.nos.today"];
+
+/// One person found: key, profile and whether the NIP-05 address was checked.
+#[derive(Debug, Clone)]
+pub struct PersonHit {
+    pub pubkey: PublicKey,
+    pub metadata: Metadata,
+    pub nip05_ok: bool,
+}
+
+/// Finds people: an npub / nprofile / hex key or a NIP-05 address (name@domain)
+/// is looked up directly, anything else is a NIP-50 search for names.
+pub async fn search_people(query: String) -> Result<Vec<PersonHit>, String> {
+    let q = query.trim().trim_start_matches("nostr:").trim_start_matches('@').to_string();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let direct = PublicKey::parse(&q).ok().or_else(|| Nip19Profile::from_bech32(&q).ok().map(|p| p.public_key));
+    let looks_nip05 = !q.contains(char::is_whitespace) && q.contains('.') && (q.contains('@') || !q.contains('/'));
+    let direct = match direct {
+        Some(pk) => Some((pk, false)),
+        None if looks_nip05 => nip05_lookup(&q).await.map(|pk| (pk, true)),
+        None => None,
+    };
+    if let Some((pubkey, checked)) = direct {
+        let found = fetch_profiles(vec![pubkey]).await;
+        let metadata = found.into_iter().next().map(|(_, m)| m).unwrap_or_default();
+        return Ok(vec![PersonHit { pubkey, metadata, nip05_ok: checked }]);
+    }
+    let general = &net().general;
+    let relays: Vec<String> = PEOPLE_SEARCH_RELAYS.iter().map(|s| s.to_string()).collect();
+    ensure(general, &relays).await;
+    let filter = Filter::new().kind(Kind::Metadata).search(&q).limit(40);
+    let target: std::collections::HashMap<&str, Vec<Filter>> = relays.iter().map(|r| (r.as_str(), vec![filter.clone()])).collect();
+    // The slow relay may take seconds: whatever came in after 5 s is enough.
+    let mut events: Vec<Event> = match general.fetch_events(target).timeout(Duration::from_secs(5)).await {
+        Ok(events) => events.into_iter().collect(),
+        Err(e) => return Err(e.to_string()),
+    };
+    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    let mut seen = HashSet::new();
+    Ok(events
+        .into_iter()
+        .filter(|e| seen.insert(e.pubkey))
+        .filter_map(|e| Metadata::from_json(&e.content).ok().map(|metadata| PersonHit { pubkey: e.pubkey, metadata, nip05_ok: false }))
+        .collect())
+}
+
+/// `name@domain` (or just `domain` for `_@domain`) → public key, via
+/// https://domain/.well-known/nostr.json.
+pub async fn nip05_lookup(address: &str) -> Option<PublicKey> {
+    let (name, domain) = address.split_once('@').unwrap_or(("_", address));
+    let name = if name.is_empty() { "_" } else { name };
+    if domain.is_empty() || !domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':') {
+        return None;
+    }
+    let url = format!("https://{domain}/.well-known/nostr.json?name={name}");
+    let resp = crate::media::http().get(&url).timeout(Duration::from_secs(6)).send().await.ok()?;
+    let doc: serde_json::Value = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
+    let names = doc.get("names")?.as_object()?;
+    let hex = names.get(name).or_else(|| names.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))?.as_str()?;
+    PublicKey::from_hex(hex).ok()
+}
+
+/// Checks that `address` (NIP-05) really points at `pubkey`.
+pub async fn nip05_check(pubkey: PublicKey, address: String) -> (PublicKey, bool) {
+    let ok = nip05_lookup(&address).await == Some(pubkey);
+    (pubkey, ok)
+}
+
 #[cfg(test)]
 mod dm_tests {
     use super::*;

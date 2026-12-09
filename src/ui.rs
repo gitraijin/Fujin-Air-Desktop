@@ -26,6 +26,7 @@ pub enum HomeTab {
     Friends,
     Recommended,
     Relays,
+    People,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -231,7 +232,10 @@ impl App {
                 }
             }
             UiMsg::SideTab(t) => self.ui.side_tab = t,
-            UiMsg::FriendFilter(s) => self.ui.friend_filter = s,
+            UiMsg::FriendFilter(s) => {
+                self.ui.friend_filter = s.clone();
+                return self.update_people(crate::people::PeopleMsg::Query(s));
+            }
             UiMsg::Page(p) => {
                 self.ui.page = p;
                 self.ui.open_thread = None;
@@ -862,7 +866,7 @@ impl App {
         match self.ui.side_tab {
             SideTab::Friends => {
                 col = col.push(
-                    text_input(tr("Search friends…", "Freunde suchen …"), &self.ui.friend_filter)
+                    text_input(tr("Search people…", "Leute suchen …"), &self.ui.friend_filter)
                         .on_input(|s| Message::Ui(UiMsg::FriendFilter(s)))
                         .padding(8)
                         .style(style::input),
@@ -893,6 +897,10 @@ impl App {
                         mouse_area(button(line).width(Length::Fill).padding([4, 8]).style(style::row(selected)).on_press(Message::Media(crate::media_ui::MediaMsg::ShowProfile(*p))))
                             .on_right_press(Message::Context(Menu::User(*p))),
                     );
+                }
+                if needle.chars().count() >= 2 {
+                    let skip: HashSet<PublicKey> = friends.iter().copied().collect();
+                    col = col.push(self.view_people_side(&skip));
                 }
             }
             SideTab::Saved => {
@@ -977,12 +985,18 @@ impl App {
                     tab("👥", tr("From friends", "Von Freunden"), HomeTab::Friends),
                     tab("👍", tr("Recommended", "Empfohlen"), HomeTab::Recommended),
                     tab("🛰", tr("Relays", "Relays"), HomeTab::Relays),
+                    tab("👤", tr("People", "Leute"), HomeTab::People),
                 ]
                 .spacing(4),
             )
             .padding(4)
             .style(style::segment),
         );
+        if self.ui.home_tab == HomeTab::People {
+            col = col.push(self.view_people_page());
+            let body = kinetic::kinetic(vscroll(container(col).center_x(Length::Fill)).height(Length::Fill));
+            return container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into();
+        }
         col = col.push(
             text_input(tr("🔍  Filter groups", "🔍  Gruppen filtern"), &self.ui.home_filter)
                 .on_input(|s| Message::Ui(UiMsg::HomeFilter(s)))
@@ -1022,6 +1036,7 @@ impl App {
                 list.truncate(60);
                 list
             }
+            HomeTab::People => Vec::new(),
             HomeTab::Relays => match &self.ui.home_relay {
                 None => Vec::new(),
                 Some(relay) => {
@@ -1042,6 +1057,7 @@ impl App {
                 HomeTab::Friends => tr("None of your friends' groups found yet (it fills as relays answer).", "Noch keine Gruppen deiner Freunde gefunden (füllt sich, wenn die Relays antworten)."),
                 HomeTab::Recommended => tr("Loading groups…", "Gruppen werden geladen …"),
                 HomeTab::Relays if self.ui.home_relay.is_none() => tr("Pick a relay above to see its groups.", "Wähle oben ein Relay, um seine Gruppen zu sehen."),
+                HomeTab::People => "",
                 HomeTab::Relays => tr("No groups on this relay (or it shows them only to members).", "Keine Gruppen auf diesem Relay (oder es zeigt sie nur Mitgliedern)."),
             };
             col = col.push(container(text(msg).size(14).color(style::muted())).padding([20, 4]));

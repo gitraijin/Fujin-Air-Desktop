@@ -2,3 +2,9 @@
 # libwebrtc (calls) is built against libc++ and needs clang on Linux.
 CXX_x86_64_unknown_linux_gnu = "clang++"
 CC_x86_64_unknown_linux_gnu = "clang"
+
+# Windows (MSVC, built on whendy): libwebrtc is linked against the static C
+# runtime, so everything must be (also makes the .exe run without the VC++
+# redistributable).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

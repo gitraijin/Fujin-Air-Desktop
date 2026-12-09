@@ -364,8 +364,22 @@ pub async fn notify(title: String, body: String) {
         if let Some(icon) = notification_icon() {
             n.icon(&icon);
         }
-        if let Err(e) = n.show() {
-            crate::console::warn("notify", format!("notification: {e}"));
+        #[cfg(target_os = "linux")]
+        {
+            // GNOME shows the app's icon and name; a click opens the window.
+            n.hint(notify_rust::Hint::DesktopEntry("fujin-air".into()));
+            n.action("default", crate::tr("Open", "Öffnen"));
+        }
+        match n.show() {
+            Err(e) => crate::console::warn("notify", format!("notification: {e}")),
+            #[cfg(target_os = "linux")]
+            Ok(handle) => handle.wait_for_action(|action| {
+                if action == "default" {
+                    crate::tray::request_show();
+                }
+            }),
+            #[cfg(not(target_os = "linux"))]
+            Ok(_) => {}
         }
     })
     .await;
