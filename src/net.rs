@@ -1,0 +1,1407 @@
+//! Network layer: two nostr-sdk clients and the async operations the UI starts.
+//!
+//! - `general`: profiles and the account's lists on ordinary relays. Never logs in.
+//! - `groups`: group relays only. Answers NIP-42 AUTH with the account key, so
+//!   private groups work — and the key is never offered to ordinary relays.
+//!
+//! Everything that arrives live (chat, metadata, member lists) comes through
+//! [`events`], one stream for both clients, which the UI subscribes to.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+
+use iced::futures::{Stream, StreamExt, stream};
+use nostr_connect::prelude::{NostrConnect, NostrConnectUri};
+use nostr_sdk::prelude::*;
+
+use crate::groups::{self, GroupRef};
+
+/// Who signs: the key itself, or a signer app over NIP-46 (Kinko, Amber,
+/// nsec.app …), which keeps the key on the phone.
+#[derive(Debug, Clone)]
+pub enum Signer {
+    Local(Keys),
+    Remote(Arc<NostrConnect>),
+}
+
+#[derive(Debug)]
+pub struct SignErr(String);
+
+impl std::fmt::Display for SignErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignErr {}
+
+fn sign_err(e: impl std::fmt::Display) -> SignErr {
+    SignErr(e.to_string())
+}
+
+type Fut<'a, T> = Pin<Box<dyn Future<Output = Result<T, SignErr>> + Send + 'a>>;
+
+impl AsyncGetPublicKey for Signer {
+    type Error = SignErr;
+    fn get_public_key_async(&self) -> Fut<'_, PublicKey> {
+        Box::pin(async move {
+            match self {
+                Signer::Local(k) => Ok(k.public_key()),
+                Signer::Remote(c) => c.get_public_key_async().await.map_err(sign_err),
+            }
+        })
+    }
+}
+
+impl AsyncSignEvent for Signer {
+    type Error = SignErr;
+    fn sign_event_async(&self, unsigned: UnsignedEvent) -> Fut<'_, Event> {
+        Box::pin(async move {
+            match self {
+                Signer::Local(k) => k.sign_event_async(unsigned).await.map_err(sign_err),
+                Signer::Remote(c) => c.sign_event_async(unsigned).await.map_err(sign_err),
+            }
+        })
+    }
+}
+
+impl AsyncNip44 for Signer {
+    type Error = SignErr;
+    fn nip44_encrypt_async<'a>(&'a self, public_key: &'a PublicKey, content: &'a str) -> Fut<'a, String> {
+        Box::pin(async move {
+            match self {
+                Signer::Local(k) => k.nip44_encrypt_async(public_key, content).await.map_err(sign_err),
+                Signer::Remote(c) => c.nip44_encrypt_async(public_key, content).await.map_err(sign_err),
+            }
+        })
+    }
+    fn nip44_decrypt_async<'a>(&'a self, public_key: &'a PublicKey, payload: &'a str) -> Fut<'a, String> {
+        Box::pin(async move {
+            match self {
+                Signer::Local(k) => k.nip44_decrypt_async(public_key, payload).await.map_err(sign_err),
+                Signer::Remote(c) => c.nip44_decrypt_async(public_key, payload).await.map_err(sign_err),
+            }
+        })
+    }
+}
+
+impl AsyncNip04 for Signer {
+    type Error = SignErr;
+    fn nip04_encrypt_async<'a>(&'a self, public_key: &'a PublicKey, content: &'a str) -> Fut<'a, String> {
+        Box::pin(async move {
+            match self {
+                Signer::Local(k) => k.nip04_encrypt_async(public_key, content).await.map_err(sign_err),
+                Signer::Remote(c) => c.nip04_encrypt_async(public_key, content).await.map_err(sign_err),
+            }
+        })
+    }
+    fn nip04_decrypt_async<'a>(&'a self, public_key: &'a PublicKey, payload: &'a str) -> Fut<'a, String> {
+        Box::pin(async move {
+            match self {
+                Signer::Local(k) => k.nip04_decrypt_async(public_key, payload).await.map_err(sign_err),
+                Signer::Remote(c) => c.nip04_decrypt_async(public_key, payload).await.map_err(sign_err),
+            }
+        })
+    }
+}
+
+/// Relays for profiles and lists until the account's own (kind 10002) are known.
+const BOOTSTRAP: [&str; 4] =
+    ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://purplepag.es"];
+
+/// The bootstrap relays, or the ones in FUJIN_BOOTSTRAP (comma-separated):
+/// for one's own relays, and for tests against a local relay.
+pub fn bootstrap() -> Vec<String> {
+    match std::env::var("FUJIN_BOOTSTRAP") {
+        Ok(list) if !list.trim().is_empty() => list.split(',').filter_map(|r| groups::normalize_relay(r.trim())).collect(),
+        _ => BOOTSTRAP.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+struct Net {
+    general: Client,
+    groups: Client,
+    /// Direct messages: the inbox relays (kind 10050) often want a NIP-42 login
+    /// before they hand out gift wraps, so this one answers AUTH too.
+    dm: Client,
+    /// The account's signer and public key; None = read-only (npub).
+    keys: Arc<RwLock<Option<(Signer, PublicKey)>>>,
+}
+
+/// The logged-in signer, or why there is none.
+fn signer() -> Result<(Signer, PublicKey), String> {
+    net().keys.read().unwrap().clone().ok_or_else(|| "read-only account".to_string())
+}
+
+/// Signs with the account's signer (a signer app may ask its user first).
+async fn sign(builder: EventBuilder) -> Result<Event, String> {
+    let (signer, _) = signer()?;
+    builder.finalize_async(&signer).await.map_err(|e| e.to_string())
+}
+
+static NET: OnceLock<Net> = OnceLock::new();
+
+fn net() -> &'static Net {
+    NET.get_or_init(|| {
+        let keys = Arc::new(RwLock::new(None));
+        let groups = Client::builder().authenticator(SharedAuth(keys.clone())).build();
+        let dm = Client::builder().authenticator(SharedAuth(keys.clone())).build();
+        Net { general: Client::new(), groups, dm, keys }
+    })
+}
+
+/// Signs NIP-42 login events with whatever key is logged in right now.
+#[derive(Debug)]
+struct SharedAuth(Arc<RwLock<Option<(Signer, PublicKey)>>>);
+
+impl Authenticator for SharedAuth {
+    fn make_auth_event<'a>(
+        &'a self,
+        relay_url: &'a RelayUrl,
+        challenge: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Event, nostr_sdk::error::Error>> + Send + 'a>> {
+        let account = self.0.read().unwrap().clone();
+        Box::pin(async move {
+            let Some((signer, _)) = account else {
+                return Err(std::io::Error::other("read-only account: cannot log in").into());
+            };
+            SignerAuthenticator::new(signer).make_auth_event(relay_url, challenge).await
+        })
+    }
+}
+
+/// What the UI hears from the network.
+#[derive(Debug, Clone)]
+pub enum NetEvent {
+    Event { relay: String, sub: SubscriptionId, event: Box<Event> },
+    /// End of stored events for a subscription.
+    Eose { sub: SubscriptionId },
+    /// A relay ended a subscription, often "auth-required: …" or "restricted: …".
+    Closed { sub: SubscriptionId, reason: String },
+}
+
+/// One stream for both clients.
+pub fn events() -> impl Stream<Item = NetEvent> {
+    let n = net();
+    let map = |note: ClientNotification| match note {
+        ClientNotification::Event { relay_url, subscription_id, event } => {
+            let relay = groups::normalize_relay(relay_url.as_str()).unwrap_or_else(|| relay_url.to_string());
+            Some(NetEvent::Event { relay, sub: subscription_id, event })
+        }
+        ClientNotification::Message { message, .. } => match *message {
+            RelayMessage::EndOfStoredEvents(sub) => Some(NetEvent::Eose { sub: sub.into_owned() }),
+            RelayMessage::Closed { subscription_id, message } => {
+                Some(NetEvent::Closed { sub: subscription_id.into_owned(), reason: message.into_owned() })
+            }
+            _ => None,
+        },
+        ClientNotification::Shutdown => None,
+    };
+    let all = stream::select(stream::select(n.general.notifications(), n.groups.notifications()), n.dm.notifications());
+    all.filter_map(move |note| {
+        let out = map(note);
+        async move { out }
+    })
+}
+
+/* ------------------------------------------------------------------ */
+/* Account                                                             */
+/* ------------------------------------------------------------------ */
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub pubkey: PublicKey,
+    pub can_sign: bool,
+}
+
+/// Logs in with an nsec (can write) or an npub (read-only).
+pub fn login(secret: Option<&str>, pubkey: Option<&str>) -> Result<Session, String> {
+    let n = net();
+    if let Some(secret) = secret {
+        let keys = Keys::parse(secret.trim()).map_err(|e| e.to_string())?;
+        let session = Session { pubkey: keys.public_key(), can_sign: true };
+        *n.keys.write().unwrap() = Some((Signer::Local(keys.clone()), keys.public_key()));
+        return Ok(session);
+    }
+    let pubkey = PublicKey::parse(pubkey.unwrap_or("").trim()).map_err(|e| e.to_string())?;
+    *n.keys.write().unwrap() = None;
+    Ok(Session { pubkey, can_sign: false })
+}
+
+pub fn logout() {
+    let old = net().keys.write().unwrap().take();
+    if let Some((Signer::Remote(connect), _)) = old {
+        tokio::spawn(async move {
+            if let Ok(c) = Arc::try_unwrap(connect) {
+                c.shutdown().await;
+            }
+        });
+    }
+}
+
+/// Before switching accounts: forgets the key, drops every relay
+/// connection with its subscriptions, and clears the seen-events cache. Relays remember a NIP-42 login per
+/// connection, so a kept connection would still count as the old account.
+pub async fn reset() {
+    logout();
+    let n = net();
+    let _ = n.general.remove_all_relays().force().await;
+    let _ = n.groups.remove_all_relays().force().await;
+    let _ = n.dm.remove_all_relays().force().await;
+    // The clients pass on each event only the first time they see it; the
+    // next account must get everything again.
+    for client in [&n.general, &n.groups, &n.dm] {
+        if let Err(e) = client.database().wipe().await {
+            crate::console::warn("net", format!("could not clear the event cache: {e}"));
+        }
+    }
+}
+
+/// A signer app login in progress or saved: the link and this app's own key
+/// for talking to the signer (not the account key).
+#[derive(Debug, Clone)]
+pub struct RemoteLogin {
+    pub uri: String,
+    pub client_secret: String,
+}
+
+/// The relay Fujin Air offers signer apps for nostrconnect:// pairing.
+/// Relays for the QR-code pairing. Not relay.nsec.app: it was unreachable
+/// (2026-12-07), and every request waits 10 s for a dead relay's OK.
+pub const CONNECT_RELAYS: [&str; 3] = ["wss://relay.raijinhub.com", "wss://relay.primal.net", "wss://relay.damus.io"];
+
+/// A fresh nostrconnect:// link for pairing (shown as QR code), with the app key.
+pub fn new_pairing() -> RemoteLogin {
+    let keys = Keys::generate();
+    // FUJIN_CONNECT_RELAYS (comma-separated) for tests against a local relay.
+    let list = std::env::var("FUJIN_CONNECT_RELAYS").unwrap_or_else(|_| CONNECT_RELAYS.join(","));
+    let relays: Vec<RelayUrl> = list.split(',').filter_map(|r| RelayUrl::parse(r.trim()).ok()).collect();
+    RemoteLogin { uri: pairing_uri(&keys.public_key(), &relays, &random_secret()), client_secret: keys.secret_key().to_secret_hex() }
+}
+
+/// The nostrconnect:// link, every value percent-encoded. nostr-sdk's own
+/// Display puts the metadata JSON in raw (spaces, quotes, braces), which QR
+/// scanners and Android's Uri parser do not all accept. `name` is what
+/// signers like Kinko and Amber show; `metadata` is what nostr-sdk parses.
+fn pairing_uri(app: &PublicKey, relays: &[RelayUrl], secret: &str) -> String {
+    const NAME: &str = "Fujin Air Desktop";
+    let mut uri = format!("nostrconnect://{}?", app.to_hex());
+    for r in relays {
+        uri.push_str(&format!("relay={}&", url_encode(r.as_str_without_trailing_slash())));
+    }
+    let metadata = format!("{{\"name\":\"{NAME}\"}}");
+    uri.push_str(&format!("secret={secret}&name={}&metadata={}", url_encode(NAME), url_encode(&metadata)));
+    uri
+}
+
+fn random_secret() -> String {
+    Keys::generate().secret_key().to_secret_hex()[..16].to_string()
+}
+
+fn url_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Logs in through a signer app: a bunker:// link from the app, or a
+/// nostrconnect:// link it scanned. Waits until the signer answered (up to
+/// `wait`), then returns the session and a bunker:// link to reconnect with
+/// next time without asking again.
+pub async fn login_remote(login: RemoteLogin, wait: Duration) -> Result<(Session, RemoteLogin), String> {
+    let uri = NostrConnectUri::parse(login.uri.trim()).map_err(|e| e.to_string())?;
+    let (secret, all_relays) = match &uri {
+        NostrConnectUri::Bunker { secret, relays, .. } => (secret.clone(), relays.clone()),
+        NostrConnectUri::Client { secret, relays, .. } => (Some(secret.clone()), relays.clone()),
+    };
+    let keys = Keys::parse(&login.client_secret).map_err(|e| e.to_string())?;
+    let uri = drop_dead_relays(uri).await;
+    let connect = NostrConnect::new(uri, keys, wait, None).map_err(|e| e.to_string())?;
+    let pubkey = connect.get_public_key_async().await.map_err(|e| e.to_string())?;
+    // For next time: the signer and its relays, with the first secret. Signers
+    // that know this app answer "ack" (Kinko), others echo the secret: both pass.
+    // All relays, also the ones that were down just now.
+    let again = match connect.bunker_uri().await {
+        Ok(NostrConnectUri::Bunker { remote_signer_public_key, .. }) => {
+            NostrConnectUri::Bunker { remote_signer_public_key, relays: all_relays, secret }.to_string()
+        }
+        _ => login.uri.clone(),
+    };
+    *net().keys.write().unwrap() = Some((Signer::Remote(Arc::new(connect)), pubkey));
+    Ok((Session { pubkey, can_sign: true }, RemoteLogin { uri: again, client_secret: login.client_secret }))
+}
+
+/// Leaves out relays that cannot even be reached: nostr-sdk waits up to 10 s
+/// for every relay's OK on each request, so one dead relay in the signer's
+/// list makes every signature 10 s slower. The signer still answers on all
+/// of them; if none answers here, all are kept.
+async fn drop_dead_relays(uri: NostrConnectUri) -> NostrConnectUri {
+    async fn reachable(relay: RelayUrl) -> Option<RelayUrl> {
+        let url = Url::parse(relay.as_str()).ok()?;
+        let addr = (url.host_str()?.to_string(), url.port_or_known_default()?);
+        match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(_)) => Some(relay),
+            _ => None,
+        }
+    }
+    let filter = |relays: Vec<RelayUrl>| async move {
+        let alive: Vec<RelayUrl> =
+            iced::futures::future::join_all(relays.iter().cloned().map(reachable)).await.into_iter().flatten().collect();
+        if alive.is_empty() { relays } else { alive }
+    };
+    match uri {
+        NostrConnectUri::Bunker { remote_signer_public_key, relays, secret } => {
+            NostrConnectUri::Bunker { remote_signer_public_key, relays: filter(relays).await, secret }
+        }
+        NostrConnectUri::Client { public_key, relays, metadata, secret } => {
+            NostrConnectUri::Client { public_key, relays: filter(relays).await, metadata, secret }
+        }
+    }
+}
+
+/// Logged in through a signer app (decrypting is slower then).
+pub fn is_remote() -> bool {
+    matches!(net().keys.read().unwrap().as_ref(), Some((Signer::Remote(_), _)))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountData {
+    pub profile: Option<Metadata>,
+    pub groups: Vec<GroupRef>,
+    /// The list event itself: saving keeps its other tags.
+    pub group_list: Option<Event>,
+    /// Custom emoji the account can use (kind 10030 and the sets it names).
+    pub emoji: Vec<EmojiSet>,
+    /// Follow list (kind 3) and mute list (kind 10000): saving keeps their other tags.
+    pub contacts: Option<Event>,
+    pub mutes: Option<Event>,
+    /// Relays from kind 10002 (read / write) and the DM inbox (kind 10050).
+    pub read_relays: Vec<String>,
+    pub write_relays: Vec<String>,
+    pub inbox: Vec<String>,
+    /// Groups kept on the list privately (encrypted to myself).
+    pub private_groups: Vec<GroupRef>,
+    /// Saved notes (kind 10003).
+    pub bookmarks: Option<Event>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmojiSet {
+    pub name: String,
+    /// (shortcode, picture URL)
+    pub emoji: Vec<(String, String)>,
+}
+
+async fn ensure(client: &Client, relays: &[String]) {
+    for url in relays {
+        let _ = client.add_relay(url.as_str()).await;
+        let _ = client.connect_relay(url.as_str()).await;
+    }
+}
+
+/// The account's profile and saved groups (kind 10009), looked up on the
+/// bootstrap relays and then on the account's own write relays (kind 10002).
+pub async fn load_account(pubkey: PublicKey) -> AccountData {
+    let general = &net().general;
+    let bootstrap: Vec<String> = bootstrap();
+    ensure(general, &bootstrap).await;
+    general.connect().and_wait(Duration::from_secs(4)).await;
+
+    let filter = Filter::new().author(pubkey).kinds([
+        Kind::Metadata,
+        Kind::RelayList,
+        Kind::Custom(groups::GROUP_LIST),
+        Kind::Custom(groups::EMOJI_LIST),
+        Kind::ContactList,
+        Kind::MuteList,
+        Kind::Custom(DM_INBOX),
+        Kind::Bookmarks,
+    ]);
+    let mut found = fetch(general, &bootstrap, filter.clone()).await;
+
+    // The account's own write relays hold the newest lists.
+    let own: Vec<String> = newest(&found, Kind::RelayList)
+        .map(|e| {
+            e.tags
+                .iter()
+                .map(|t| t.as_slice())
+                .filter(|t| t.first().is_some_and(|n| n == "r") && t.get(2).is_none_or(|m| m == "write"))
+                .filter_map(|t| t.get(1).and_then(|u| groups::normalize_relay(u)))
+                .filter(|u| !bootstrap.contains(u))
+                .take(4)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !own.is_empty() {
+        ensure(general, &own).await;
+        found.extend(fetch(general, &own, filter).await);
+    }
+
+    // Custom emoji: the list's own emoji tags, then the emoji sets (30030) it points to.
+    let mut emoji = Vec::new();
+    if let Some(list) = newest(&found, Kind::Custom(groups::EMOJI_LIST)) {
+        let own_emoji = crate::media::emoji_tags(list);
+        if !own_emoji.is_empty() {
+            let name = crate::tr("My emoji", "Meine Emoji").to_string();
+            emoji.push(EmojiSet { name, emoji: own_emoji.iter().map(|(c, u)| (c.to_string(), u.to_string())).collect() });
+        }
+        let coords: Vec<Coordinate> = list
+            .tags
+            .iter()
+            .map(|t| t.as_slice())
+            .filter(|t| t.first().is_some_and(|n| n == "a"))
+            .filter_map(|t| t.get(1).and_then(|c| Coordinate::parse(c).ok()))
+            .filter(|c| c.kind == Kind::Custom(groups::EMOJI_SET))
+            .take(30)
+            .collect();
+        if !coords.is_empty() {
+            let mut relays = bootstrap.clone();
+            relays.extend(own.iter().cloned());
+            emoji.extend(fetch_emoji_sets(general, &relays, &coords).await);
+        }
+    }
+
+    // Groups kept private on the list: NIP-44 to myself in the content.
+    let mut private_groups = Vec::new();
+    if let Some(list) = newest(&found, Kind::Custom(groups::GROUP_LIST)).filter(|e| !e.content.trim().is_empty())
+        && let Ok((signer, me)) = signer()
+        && me == pubkey
+    {
+        let plain = match signer.nip44_decrypt_async(&me, &list.content).await {
+            Ok(p) => Ok(p),
+            Err(_) => signer.nip04_decrypt_async(&me, &list.content).await,
+        };
+        if let Ok(plain) = plain
+            && let Ok(tags) = serde_json::from_str::<Vec<Vec<String>>>(&plain)
+        {
+            for t in tags {
+                if t.len() >= 3 && t[0] == "group"
+                    && let Some(relay) = groups::normalize_relay(&t[2])
+                {
+                    let g = GroupRef::new(relay, t[1].clone());
+                    if !private_groups.contains(&g) {
+                        private_groups.push(g);
+                    }
+                }
+            }
+        }
+    }
+
+    AccountData {
+        private_groups,
+        bookmarks: newest(&found, Kind::Bookmarks).cloned(),
+        profile: newest(&found, Kind::Metadata).and_then(|e| Metadata::from_json(&e.content).ok()),
+        groups: newest(&found, Kind::Custom(groups::GROUP_LIST)).map(groups::parse_group_list).unwrap_or_default(),
+        group_list: newest(&found, Kind::Custom(groups::GROUP_LIST)).cloned(),
+        emoji,
+        contacts: newest(&found, Kind::ContactList).cloned(),
+        mutes: newest(&found, Kind::MuteList).cloned(),
+        read_relays: newest(&found, Kind::RelayList).map(|e| relay_list(e, "read")).unwrap_or_default(),
+        write_relays: newest(&found, Kind::RelayList).map(|e| relay_list(e, "write")).unwrap_or_default(),
+        inbox: newest(&found, Kind::Custom(DM_INBOX)).map(inbox_relays).unwrap_or_default(),
+    }
+}
+
+/// Relays of a kind 10002 list for one direction ("read" or "write"); no marker = both.
+fn relay_list(event: &Event, marker: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in event.tags.iter().map(|t| t.as_slice()) {
+        if t.first().is_some_and(|n| n == "r") && t.get(2).is_none_or(|m| m == marker)
+            && let Some(url) = t.get(1).and_then(|u| groups::normalize_relay(u))
+                && !out.contains(&url) {
+                    out.push(url);
+                }
+    }
+    out.truncate(8);
+    out
+}
+
+/// Relays of a kind 10050 DM inbox list: ["relay", url].
+fn inbox_relays(event: &Event) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in event.tags.iter().map(|t| t.as_slice()) {
+        if t.first().is_some_and(|n| n == "relay")
+            && let Some(url) = t.get(1).and_then(|u| groups::normalize_relay(u))
+                && !out.contains(&url) {
+                    out.push(url);
+                }
+    }
+    out.truncate(6);
+    out
+}
+
+async fn fetch_emoji_sets(client: &Client, relays: &[String], coords: &[Coordinate]) -> Vec<EmojiSet> {
+    let mut sets = Vec::new();
+    for coord in coords {
+        let filter = Filter::new().kind(coord.kind).author(coord.public_key).identifier(coord.identifier.clone());
+        let found = fetch(client, relays, filter).await;
+        let Some(event) = found.iter().max_by_key(|e| e.created_at) else { continue };
+        let emoji: Vec<(String, String)> =
+            crate::media::emoji_tags(event).into_iter().map(|(c, u)| (c.to_string(), u.to_string())).collect();
+        if emoji.is_empty() {
+            continue;
+        }
+        let tag = |name: &str| {
+            event.tags.iter().map(|t| t.as_slice()).find(|t| t.first().is_some_and(|n| n == name)).and_then(|t| t.get(1).cloned())
+        };
+        let name = tag("title").or_else(|| tag("name")).unwrap_or_else(|| coord.identifier.clone());
+        sets.push(EmojiSet { name, emoji });
+    }
+    sets
+}
+
+async fn fetch(client: &Client, relays: &[String], filter: Filter) -> Vec<Event> {
+    let target: std::collections::HashMap<&str, Vec<Filter>> =
+        relays.iter().map(|r| (r.as_str(), vec![filter.clone()])).collect();
+    match client.fetch_events(target).timeout(Duration::from_secs(8)).await {
+        Ok(events) => events.into_iter().collect(),
+        Err(e) => {
+            crate::console::warn("net", format!("fetch failed: {e}"));
+            Vec::new()
+        }
+    }
+}
+
+fn newest(events: &[Event], kind: Kind) -> Option<&Event> {
+    events.iter().filter(|e| e.kind == kind).max_by_key(|e| e.created_at)
+}
+
+/// Profiles (kind 0) for the given authors.
+pub async fn fetch_profiles(authors: Vec<PublicKey>) -> Vec<(PublicKey, Metadata)> {
+    let general = &net().general;
+    let relays: Vec<String> = bootstrap();
+    ensure(general, &relays).await;
+    let filter = Filter::new().authors(authors).kind(Kind::Metadata);
+    let mut events = fetch(general, &relays, filter).await;
+    events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+    let mut seen = HashSet::new();
+    events
+        .into_iter()
+        .filter(|e| seen.insert(e.pubkey))
+        .filter_map(|e| Metadata::from_json(&e.content).ok().map(|m| (e.pubkey, m)))
+        .collect()
+}
+
+/* ------------------------------------------------------------------ */
+/* Groups                                                              */
+/* ------------------------------------------------------------------ */
+
+async fn subscribe(relay: &str, filters: Vec<Filter>) -> Result<SubscriptionId, String> {
+    let client = &net().groups;
+    ensure(client, &[relay.to_string()]).await;
+    let target: std::collections::HashMap<&str, Vec<Filter>> = [(relay, filters)].into_iter().collect();
+    client.subscribe(target).await.map(|out| out.id().clone()).map_err(|e| e.to_string())
+}
+
+/// All groups a relay lists (kind 39000), live.
+pub async fn watch_relay(relay: String) -> Result<SubscriptionId, String> {
+    // Member lists too: the home page shows how many people each group has.
+    // 500, not more: many relays (strfry's default) refuse the whole request
+    // above that ("blocked: limit too high"), and the group list stays empty.
+    subscribe(&relay, vec![Filter::new().kinds([Kind::Custom(groups::META), Kind::Custom(groups::MEMBERS)]).limit(500)]).await
+}
+
+/// A group's chat, reactions and member lists, live: the latest `limit`
+/// messages first, then everything new.
+pub async fn watch_group(group: GroupRef, limit: usize) -> Result<SubscriptionId, String> {
+    let h = SingleLetterTag::from_char('h').expect("h is a single letter");
+    let filters = vec![
+        Filter::new().kind(Kind::Custom(groups::CHAT)).custom_tag(h, group.id.clone()).limit(limit),
+        Filter::new().kind(Kind::Custom(groups::REACTION)).custom_tag(h, group.id.clone()).limit(limit * 4),
+        // Deletions by admins, and join requests (for admins to let people in).
+        Filter::new().kinds([Kind::Custom(groups::DELETE_EVENT), Kind::Custom(groups::JOIN)]).custom_tag(h, group.id.clone()).limit(200),
+        // Who was let in, removed or left: lines in the chat.
+        Filter::new()
+            .kinds([Kind::Custom(groups::PUT_USER), Kind::Custom(groups::REMOVE_USER), Kind::Custom(groups::LEAVE)])
+            .custom_tag(h, group.id.clone())
+            .limit(100),
+        // Threads (NIP-7D kind 11) and their comments (NIP-22 kind 1111).
+        Filter::new().kind(Kind::Custom(groups::THREAD)).custom_tag(h, group.id.clone()).limit(100),
+        Filter::new().kind(Kind::Custom(groups::COMMENT)).custom_tag(h, group.id.clone()).limit(500),
+        Filter::new()
+            .kinds([Kind::Custom(groups::META), Kind::Custom(groups::ADMINS), Kind::Custom(groups::MEMBERS), Kind::Custom(groups::ROLES)])
+            .identifier(group.id.clone()),
+    ];
+    subscribe(&group.relay, filters).await
+}
+
+/// New chat in the saved groups of one relay, for unread counters: everything
+/// since `since`, live.
+pub async fn watch_saved(relay: String, ids: Vec<String>, since: Timestamp) -> Result<SubscriptionId, String> {
+    let h = SingleLetterTag::from_char('h').expect("h is a single letter");
+    // Reactions too: "X reacted to your message" in the notifications.
+    subscribe(&relay, vec![Filter::new().kinds([Kind::Custom(groups::CHAT), Kind::Custom(groups::REACTION)]).custom_tags(h, ids).since(since).limit(500)]).await
+}
+
+pub async fn unwatch(id: SubscriptionId) {
+    let _ = net().groups.unsubscribe(&id).await;
+}
+
+/// Signs and publishes to the group's relay only (group events belong to
+/// their group). Returns the relay's reason when it refuses.
+pub async fn publish(relay: String, builder: EventBuilder) -> Result<Event, String> {
+    let n = net();
+    let event = sign(builder).await?;
+    ensure(&n.groups, std::slice::from_ref(&relay)).await;
+    let out = n.groups.send_event(&event).to([relay.as_str()]).await.map_err(|e| e.to_string())?;
+    if out.success.is_empty() {
+        let reason = out.failed.into_values().next().unwrap_or_else(|| "no answer".into());
+        return Err(reason);
+    }
+    Ok(event)
+}
+
+/// Creates a group: kind 9007 with a fresh id, then its name and settings
+/// (9002). The relay makes the creator its admin.
+pub async fn create_group(relay: String, meta: groups::MetaEdit, id: Option<String>) -> Result<GroupRef, String> {
+    let group = GroupRef::new(relay.clone(), id.filter(|i| !i.trim().is_empty()).map(|i| i.trim().to_string()).unwrap_or_else(groups::new_group_id));
+    publish(relay.clone(), groups::create_group_builder(&group)).await?;
+    publish(relay, groups::edit_meta_builder(&group, &meta)).await.map_err(|e| format!("group created, settings refused: {e}"))?;
+    Ok(group)
+}
+
+/// Saves the group list (kind 10009) to the account's relays. Tags other
+/// than groups (and the content, which may be encrypted entries) stay as they were.
+pub async fn save_group_list(base: Option<Event>, list: Vec<GroupRef>, private: Vec<GroupRef>) -> Result<Event, String> {
+    let n = net();
+    let (signer, me) = signer()?;
+    let mut tags: Vec<Tag> = base
+        .as_ref()
+        .map(|e| e.tags.iter().filter(|t| t.as_slice().first().is_none_or(|k| k != "group")).cloned().collect())
+        .unwrap_or_default();
+    // Keep the names others wrote (["group", id, relay, name]).
+    let values = |g: &GroupRef| {
+        let old = base.as_ref().and_then(|e| {
+            e.tags.iter().map(|t| t.as_slice()).find(|t| {
+                t.len() >= 3 && t[0] == "group" && t[1] == g.id && groups::normalize_relay(&t[2]).as_deref() == Some(&g.relay)
+            })
+        });
+        let mut values = vec![g.id.clone(), g.relay.clone()];
+        if let Some(name) = old.and_then(|t| t.get(3)) {
+            values.push(name.clone());
+        }
+        values
+    };
+    for g in list.iter().filter(|g| !private.contains(g)) {
+        tags.push(Tag::custom("group", values(g)));
+    }
+    // The private ones: encrypted to myself, nobody else sees them.
+    let content = if private.is_empty() {
+        String::new()
+    } else {
+        let hidden: Vec<Vec<String>> = private
+            .iter()
+            .filter(|g| list.contains(g))
+            .map(|g| {
+                let mut t = vec!["group".to_string()];
+                t.extend(values(g));
+                t
+            })
+            .collect();
+        let plain = serde_json::to_string(&hidden).map_err(|e| e.to_string())?;
+        signer.nip44_encrypt_async(&me, &plain).await.map_err(|e| e.to_string())?
+    };
+    let event = sign(EventBuilder::new(Kind::Custom(groups::GROUP_LIST), content).tags(tags)).await?;
+    let out = n.general.send_event(&event).await.map_err(|e| e.to_string())?;
+    if out.success.is_empty() { Err("no relay accepted the list".into()) } else { Ok(event) }
+}
+
+/* ------------------------------------------------------------------ */
+/* Relay information (NIP-11)                                          */
+/* ------------------------------------------------------------------ */
+
+#[derive(Debug, Clone, Default)]
+pub struct RelayInfo {
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    /// The relay's own key (`self`): it signs group metadata (39000–39003).
+    pub signer: Option<PublicKey>,
+}
+
+/// The relay's information document, read leniently: relays fill it in many ways.
+pub async fn relay_info(relay: String) -> Result<RelayInfo, String> {
+    let url = relay.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
+    let response = crate::media::http()
+        .get(url)
+        .header("Accept", "application/nostr+json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let body = response.bytes().await.map_err(|e| e.to_string())?;
+    let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let field = |k: &str| doc.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    Ok(RelayInfo {
+        name: field("name"),
+        icon: field("icon").filter(|u| crate::media::usable(u)),
+        signer: field("self").and_then(|k| PublicKey::from_hex(&k).ok()),
+    })
+}
+
+/* ------------------------------------------------------------------ */
+/* Account events: profile, follow and mute lists                      */
+/* ------------------------------------------------------------------ */
+
+/// Signs and sends to the ordinary relays (bootstrap and the account's own).
+pub async fn publish_general(builder: EventBuilder) -> Result<Event, String> {
+    let n = net();
+    let event = sign(builder).await?;
+    let out = n.general.send_event(&event).await.map_err(|e| e.to_string())?;
+    if out.success.is_empty() {
+        return Err(out.failed.into_values().next().unwrap_or_else(|| "no relay accepted it".into()));
+    }
+    Ok(event)
+}
+
+/* ------------------------------------------------------------------ */
+/* Blossom upload (BUD-02)                                             */
+/* ------------------------------------------------------------------ */
+
+/// Where pictures go unless the user picks another server (as in the phone app).
+pub const BLOSSOM: &str = "https://blossom.primal.net";
+const MAX_UPLOAD: u64 = 50 * 1024 * 1024;
+
+/// Uploads a file and returns its URL. The server checks a signed kind 24242
+/// event that names the file's SHA-256 and expires in five minutes.
+#[derive(Debug, Clone)]
+pub struct Uploaded {
+    pub url: String,
+    pub sha256: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+impl Uploaded {
+    /// NIP-92 media tag for a message that contains the link.
+    pub fn imeta(&self) -> Tag {
+        Tag::custom("imeta", [format!("url {}", self.url), format!("m {}", self.mime), format!("x {}", self.sha256), format!("size {}", self.size)])
+    }
+}
+
+pub async fn upload(server: String, path: std::path::PathBuf) -> Result<String, String> {
+    upload_file(server, path).await.map(|u| u.url)
+}
+
+pub async fn upload_file(server: String, path: std::path::PathBuf) -> Result<Uploaded, String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    signer()?;
+    let size = tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?.len();
+    if size > MAX_UPLOAD {
+        return Err(format!("file too large ({} MB, at most 50)", size / 1024 / 1024));
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+    let expires = Timestamp::now().as_secs() + 300;
+    let auth = sign(EventBuilder::new(Kind::Custom(24242), format!("Upload {name}")).tags([
+        Tag::custom("t", ["upload"]),
+        Tag::custom("x", [hash.clone()]),
+        Tag::custom("expiration", [expires.to_string()]),
+    ]))
+    .await?;
+    let header = format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(auth.as_json()));
+    let response = crate::media::http()
+        .put(format!("{}/upload", server.trim_end_matches('/')))
+        .header("Authorization", header)
+        .header("Content-Type", mime_of(&name))
+        .header("X-SHA-256", &hash)
+        .timeout(Duration::from_secs(120))
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status();
+    let body = response.bytes().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let reason = String::from_utf8_lossy(&body).chars().take(200).collect::<String>();
+        return Err(format!("HTTP {status}: {reason}"));
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let url = doc.get("url").and_then(|u| u.as_str()).map(str::to_string).ok_or("server sent no URL")?;
+    Ok(Uploaded { url, sha256: hash, mime: mime_of(&name).to_string(), size })
+}
+
+pub fn mime_of(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Direct messages: NIP-17 (gift-wrapped), NIP-04 read only            */
+/* ------------------------------------------------------------------ */
+
+pub const DM_INBOX: u16 = 10050;
+const GIFT_WRAP: u16 = 1059;
+const LEGACY_DM: u16 = 4;
+
+/// Where an own message stands. Others' messages are always `Sent`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum DmState {
+    #[default]
+    Sent,
+    Sending,
+    Failed(String),
+}
+
+/// A decrypted direct message, or a reaction to one.
+#[derive(Debug, Clone)]
+pub struct Dm {
+    /// The inner message's id (the rumor), so a copy for me and one for them count once.
+    pub id: EventId,
+    pub peer: PublicKey,
+    pub from_me: bool,
+    pub text: String,
+    pub at: Timestamp,
+    /// Old NIP-04 message: encrypted badly (metadata public), shown with a hint.
+    pub legacy: bool,
+    /// Custom emoji (NIP-30) of the message: (code, url).
+    pub emoji: Vec<(String, String)>,
+    /// The message this one answers (kind 14 `e` tag).
+    pub reply_to: Option<EventId>,
+    /// Set for a reaction (kind 7 in a gift wrap): the message it is about;
+    /// `text` is then the emoji.
+    pub react_to: Option<EventId>,
+    pub state: DmState,
+}
+
+pub fn is_dm_kind(kind: Kind) -> bool {
+    kind == Kind::Custom(GIFT_WRAP) || kind == Kind::Custom(LEGACY_DM)
+}
+
+/// Gift wraps and old DMs for me, live. Gift wraps carry a random time up to
+/// two days back, so there is no "since": the newest 500 instead (more and
+/// many relays refuse the whole request: "blocked: limit too high").
+pub async fn watch_dms(relays: Vec<String>, me: PublicKey) -> Result<SubscriptionId, String> {
+    let client = &net().dm;
+    ensure(client, &relays).await;
+    let filters = vec![
+        // Through a signer app every message is two round trips to the phone.
+        Filter::new().kind(Kind::Custom(GIFT_WRAP)).pubkey(me).limit(if is_remote() { 150 } else { 500 }),
+        Filter::new().kind(Kind::Custom(LEGACY_DM)).pubkey(me).limit(500),
+        Filter::new().kind(Kind::Custom(LEGACY_DM)).author(me).limit(500),
+        // Call signals (offers, answers, hang-ups) from now on: they are ephemeral.
+        Filter::new().kind(Kind::Custom(crate::calls::SIGNAL_KIND)).pubkey(me).since(Timestamp::now()),
+    ];
+    let target: std::collections::HashMap<&str, Vec<Filter>> = relays.iter().map(|r| (r.as_str(), filters.clone())).collect();
+    client.subscribe(target).await.map(|out| out.id().clone()).map_err(|e| e.to_string())
+}
+
+pub async fn unwatch_dms(id: SubscriptionId) {
+    let _ = net().dm.unsubscribe(&id).await;
+}
+
+/// Opens a gift wrap or an old DM. The seal's signer must be the message's
+/// author: otherwise anyone could put words in someone else's mouth.
+pub async fn open_dm(event: Event) -> Result<Dm, String> {
+    let (signer, me) = signer()?;
+    match signer {
+        Signer::Local(keys) => tokio::task::spawn_blocking(move || {
+            // Local keys: no waiting anywhere, so run the future right here.
+            futures_lite_block(open_dm_with(&keys, me, &event))
+        })
+        .await
+        .map_err(|e| e.to_string())?,
+        Signer::Remote(_) => {
+            // A signer app answers one request after the other: a few at a time.
+            static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+            let _turn = GATE.acquire().await.map_err(|e| e.to_string())?;
+            open_dm_with(&signer, me, &event).await
+        }
+    }
+}
+
+/// Runs a future that never waits (local crypto) to its end.
+fn futures_lite_block<F: Future>(f: F) -> F::Output {
+    iced::futures::executor::block_on(f)
+}
+
+fn first_tag(tags: &Tags, name: &str) -> Option<String> {
+    tags.iter().map(|t| t.as_slice()).find(|t| t.len() >= 2 && t[0] == name).map(|t| t[1].clone())
+}
+
+async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, event: &Event) -> Result<Dm, String> {
+    if event.kind == Kind::Custom(LEGACY_DM) {
+        let from_me = event.pubkey == me;
+        let peer = if from_me { groups::parse_people(event).into_iter().next().ok_or("no recipient")? } else { event.pubkey };
+        let text = signer.nip04_decrypt_async(&peer, &event.content).await.map_err(|e| e.to_string())?;
+        return Ok(Dm {
+            id: event.id,
+            peer,
+            from_me,
+            text,
+            at: event.created_at,
+            legacy: true,
+            emoji: Vec::new(),
+            reply_to: None,
+            react_to: None,
+            state: DmState::Sent,
+        });
+    }
+    let gift = UnwrappedGift::from_gift_wrap_async(signer, event).await.map_err(|e| e.to_string())?;
+    let rumor = gift.rumor;
+    if gift.sender != rumor.pubkey {
+        return Err("seal and message have different authors".into());
+    }
+    let kind = rumor.kind.as_u16();
+    if !matches!(kind, 14 | 15 | 7) {
+        return Err(format!("not a chat message (kind {kind})"));
+    }
+    let from_me = rumor.pubkey == me;
+    let peer = if from_me {
+        // The first recipient that is not me (group DMs are shown by their first member for now).
+        rumor.tags.iter().map(|t| t.as_slice()).filter(|t| t.first().is_some_and(|n| n == "p"))
+            .filter_map(|t| t.get(1).and_then(|p| PublicKey::from_hex(p).ok()))
+            .find(|p| p != &me)
+            .unwrap_or(me)
+    } else {
+        rumor.pubkey
+    };
+    let id = rumor.id.unwrap_or(event.id);
+    let emoji = rumor
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .filter(|t| t.len() >= 3 && t[0] == "emoji" && crate::media::usable(&t[2]))
+        .map(|t| (t[1].clone(), t[2].clone()))
+        .collect();
+    let e_tag = first_tag(&rumor.tags, "e").and_then(|h| EventId::from_hex(&h).ok());
+    let mut text = rumor.content.clone();
+    // A file (kind 15): the content is its link. Most apps encrypt the file
+    // itself (AES-GCM); those cannot be shown yet, so say what it is.
+    if kind == 15 && first_tag(&rumor.tags, "decryption-key").is_some() {
+        let mime = first_tag(&rumor.tags, "file-type").unwrap_or_else(|| "file".into());
+        text = format!("📎 {mime} ({})", crate::tr("encrypted, cannot be shown yet", "verschlüsselt, noch nicht anzeigbar"));
+    }
+    if kind == 7 && text.is_empty() {
+        text = "💜".into();
+    }
+    Ok(Dm {
+        id,
+        peer,
+        from_me,
+        text,
+        at: rumor.created_at,
+        legacy: false,
+        emoji,
+        reply_to: if kind == 7 { None } else { e_tag },
+        react_to: if kind == 7 { Some(e_tag.ok_or("reaction without target")?) } else { None },
+        state: DmState::Sent,
+    })
+}
+
+/// Someone's DM inbox relays (kind 10050). Looked up on the bootstrap relays
+/// and on the relays the person writes to (kind 10002). Without an inbox,
+/// their read relays (NIP-65) are the next best place. Remembered 10 minutes.
+async fn inbox_of(pubkey: PublicKey) -> Vec<String> {
+    static CACHE: OnceLock<tokio::sync::Mutex<std::collections::HashMap<PublicKey, (Vec<String>, std::time::Instant)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((relays, at)) = cache.lock().await.get(&pubkey)
+        && at.elapsed() < Duration::from_secs(600)
+    {
+        return relays.clone();
+    }
+    let general = &net().general;
+    let relays: Vec<String> = bootstrap();
+    ensure(general, &relays).await;
+    let filter = Filter::new().author(pubkey).kinds([Kind::Custom(DM_INBOX), Kind::RelayList]);
+    let mut found = fetch(general, &relays, filter.clone()).await;
+    let mut inbox = newest(&found, Kind::Custom(DM_INBOX)).map(inbox_relays).unwrap_or_default();
+    if inbox.is_empty() {
+        let writes: Vec<String> = newest(&found, Kind::RelayList)
+            .map(|e| relay_list(e, "write"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !relays.contains(r))
+            .take(5)
+            .collect();
+        if !writes.is_empty() {
+            ensure(general, &writes).await;
+            found.extend(fetch(general, &writes, filter).await);
+            inbox = newest(&found, Kind::Custom(DM_INBOX)).map(inbox_relays).unwrap_or_default();
+        }
+    }
+    if inbox.is_empty() {
+        inbox = newest(&found, Kind::RelayList).map(|e| relay_list(e, "read")).unwrap_or_default().into_iter().take(4).collect();
+    }
+    if !inbox.is_empty() {
+        cache.lock().await.insert(pubkey, (inbox.clone(), std::time::Instant::now()));
+    }
+    inbox
+}
+
+/// A message ready to go: the inner message, and once sealed one gift wrap
+/// for the recipient and one for me (so my other devices see what I wrote).
+/// Kept until a relay took it, for retries with the very same wraps.
+#[derive(Debug, Clone)]
+pub struct Outgoing {
+    peer: PublicKey,
+    rumor: UnsignedEvent,
+    wraps: Option<(Event, Event)>,
+}
+
+impl Outgoing {
+    /// The gift wraps' ids once sealed (they come back from my inbox: no need to open them).
+    pub fn wrap_ids(&self) -> Vec<EventId> {
+        self.wraps.iter().flat_map(|(a, b)| [a.id, b.id]).collect()
+    }
+}
+
+/// What to send in a DM conversation.
+pub enum DmDraft {
+    Text { text: String, emoji: Vec<(String, String)>, reply_to: Option<EventId> },
+    Reaction { target: EventId, glyph: String, emoji_url: Option<String> },
+}
+
+/// Builds a message (kind 14) or reaction (kind 7, NIP-25 inside NIP-17).
+/// Nothing is signed or sent yet: the UI shows the message at once.
+pub fn build_dm(peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), String> {
+    let (_, me) = signer()?;
+    let p = Tag::custom("p", [peer.to_hex()]);
+    let (builder, mut dm) = match draft {
+        DmDraft::Text { text, emoji, reply_to } => {
+            let mut b = EventBuilder::new(Kind::PrivateDirectMessage, text.clone()).tag(p);
+            if let Some(target) = reply_to {
+                b = b.tag(Tag::custom("e", [target.to_hex()]));
+            }
+            b = b.tags(emoji.iter().map(|(c, u)| Tag::custom("emoji", [c.clone(), u.clone()])));
+            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text, at: Timestamp::now(), legacy: false, emoji, reply_to, react_to: None, state: DmState::Sending };
+            (b, dm)
+        }
+        DmDraft::Reaction { target, glyph, emoji_url } => {
+            let mut b = EventBuilder::new(Kind::Reaction, glyph.clone()).tag(Tag::custom("e", [target.to_hex()])).tag(p).tag(Tag::custom("k", ["14"]));
+            let mut emoji = Vec::new();
+            if let Some(url) = emoji_url {
+                let code = glyph.trim_matches(':').to_string();
+                b = b.tag(Tag::custom("emoji", [code.clone(), url.clone()]));
+                emoji.push((code, url));
+            }
+            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text: glyph, at: Timestamp::now(), legacy: false, emoji, reply_to: None, react_to: Some(target), state: DmState::Sending };
+            (b, dm)
+        }
+    };
+    let mut rumor = builder.finalize_unsigned(me);
+    rumor.ensure_id();
+    dm.id = rumor.id.expect("ensured");
+    dm.at = rumor.created_at;
+    Ok((dm, Outgoing { peer, rumor, wraps: None }))
+}
+
+/// Sends a built message: to the recipient's inbox (or, without one, their
+/// read relays, or the usual big relays), and my copy to my inbox. Success
+/// means at least one of their relays took it. Sending again is harmless:
+/// the wraps are the same events.
+pub async fn deliver_dm(mut out: Outgoing, my_relays: Vec<String>) -> (Outgoing, Result<(), String>) {
+    let res = deliver_inner(&mut out, my_relays).await;
+    (out, res)
+}
+
+async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>) -> Result<(), String> {
+    let n = net();
+    if out.wraps.is_none() {
+        let (signer, me) = signer()?;
+        let for_peer = GiftWrapBuilder::new(out.peer, out.rumor.clone()).finalize_async(&signer).await.map_err(|e| e.to_string())?;
+        let for_me = GiftWrapBuilder::new(me, out.rumor.clone()).finalize_async(&signer).await.map_err(|e| e.to_string())?;
+        out.wraps = Some((for_peer, for_me));
+    }
+    let (for_peer, for_me) = out.wraps.clone().expect("just made");
+    let mut theirs = inbox_of(out.peer).await;
+    if theirs.is_empty() {
+        theirs = bootstrap();
+    }
+    ensure(&n.dm, &theirs).await;
+    let sent = n.dm.send_event(&for_peer).to(theirs.iter().map(String::as_str)).await.map_err(|e| e.to_string())?;
+    if sent.success.is_empty() {
+        let why = sent.failed.into_values().next().unwrap_or_else(|| "no relay took the message".into());
+        return Err(why);
+    }
+    ensure(&n.dm, &my_relays).await;
+    let _ = n.dm.send_event(&for_me).to(my_relays.iter().map(String::as_str)).await;
+    Ok(())
+}
+
+/// Publishes the account's DM inbox list (kind 10050).
+pub async fn setup_inbox(relays: Vec<String>) -> Result<Event, String> {
+    let tags: Vec<Tag> = relays.iter().map(|r| Tag::custom("relay", [r.clone()])).collect();
+    publish_general(EventBuilder::new(Kind::Custom(DM_INBOX), "").tags(tags)).await
+}
+
+/* ------------------------------------------------------------------ */
+/* Feeds and threads (ordinary relays, no login)                       */
+/* ------------------------------------------------------------------ */
+
+/// A live subscription on the ordinary relays.
+/// Like `watch_general`, with an id chosen beforehand: the caller knows it
+/// before the first stored event comes in (fast relays answer at once).
+pub async fn watch_general_as(id: SubscriptionId, filters: Vec<Filter>, relays: Vec<String>) -> Result<SubscriptionId, String> {
+    let client = &net().general;
+    ensure(client, &relays).await;
+    let target: std::collections::HashMap<&str, Vec<Filter>> = relays.iter().map(|r| (r.as_str(), filters.clone())).collect();
+    client.subscribe(target).with_id(id).await.map(|out| out.id().clone()).map_err(|e| e.to_string())
+}
+
+pub async fn unwatch_general(id: SubscriptionId) {
+    let _ = net().general.unsubscribe(&id).await;
+}
+
+/// Stored events once (e.g. older notes for "load more").
+pub async fn fetch_general(filters: Vec<Filter>, relays: Vec<String>) -> Vec<Event> {
+    let client = &net().general;
+    ensure(client, &relays).await;
+    let target: std::collections::HashMap<&str, Vec<Filter>> = relays.iter().map(|r| (r.as_str(), filters.clone())).collect();
+    match client.fetch_events(target).timeout(Duration::from_secs(10)).await {
+        Ok(events) => events.into_iter().collect(),
+        Err(e) => {
+            crate::console::warn("net", format!("fetch failed: {e}"));
+            Vec::new()
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* GIF search: file events (kind 1063, NIP-94) on search relays        */
+/* ------------------------------------------------------------------ */
+
+/// Relays that answer NIP-50 searches for GIF file events (checked 2026-12-02).
+pub const GIF_SEARCH_RELAYS: [&str; 2] = ["wss://nostr.wine", "wss://relay.ditto.pub"];
+
+#[derive(Debug, Clone)]
+pub struct GifHit {
+    pub url: String,
+    /// A smaller preview, if the event names one.
+    pub thumb: Option<String>,
+}
+
+/// GIFs for a search word. No API key, no GIF company: only the two search
+/// relays see the words.
+pub async fn search_gifs(query: String) -> Result<Vec<GifHit>, String> {
+    let general = &net().general;
+    let relays: Vec<String> = GIF_SEARCH_RELAYS.iter().map(|s| s.to_string()).collect();
+    ensure(general, &relays).await;
+    let m = SingleLetterTag::from_char('m').expect("m is a single letter");
+    let filter = Filter::new().kind(Kind::Custom(1063)).search(query).custom_tag(m, "image/gif").limit(40);
+    let events = fetch(general, &relays, filter).await;
+    let mut out: Vec<GifHit> = Vec::new();
+    for e in events {
+        let tag = |name: &str| e.tags.iter().map(|t| t.as_slice()).find(|t| t.first().is_some_and(|n| n == name)).and_then(|t| t.get(1).cloned());
+        let Some(url) = tag("url").filter(|u| crate::media::usable(u)) else { continue };
+        if out.iter().any(|h| h.url == url) {
+            continue;
+        }
+        out.push(GifHit { url, thumb: tag("thumb").filter(|u| crate::media::usable(u)) });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod dm_tests {
+    use super::*;
+
+    #[test]
+    fn pairing_link_is_encoded_and_parses() {
+        let login = new_pairing();
+        assert!(!login.uri.contains(' ') && !login.uri.contains('"') && !login.uri.contains('{'), "{}", login.uri);
+        assert!(login.uri.contains("name=Fujin%20Air%20Desktop"));
+        match NostrConnectUri::parse(&login.uri).unwrap() {
+            NostrConnectUri::Client { relays, secret, .. } => {
+                assert!(!relays.is_empty());
+                assert_eq!(secret.len(), 16);
+            }
+            _ => panic!("not a client link"),
+        }
+    }
+
+    fn open_with(keys: &Keys, event: &Event) -> Result<Dm, String> {
+        futures_lite_block(open_dm_with(keys, keys.public_key(), event))
+    }
+
+    #[test]
+    fn gift_wrap_round_trip() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "hi bob")
+            .tag(Tag::custom("p", [bob.public_key().to_hex()]))
+            .finalize_unsigned(alice.public_key());
+        let for_bob = GiftWrapBuilder::new(bob.public_key(), rumor.clone()).finalize(&alice).unwrap();
+        let for_alice = GiftWrapBuilder::new(alice.public_key(), rumor).finalize(&alice).unwrap();
+
+        let at_bob = open_with(&bob, &for_bob).unwrap();
+        assert_eq!(at_bob.peer, alice.public_key());
+        assert!(!at_bob.from_me);
+        assert_eq!(at_bob.text, "hi bob");
+
+        let at_alice = open_with(&alice, &for_alice).unwrap();
+        assert_eq!(at_alice.peer, bob.public_key());
+        assert!(at_alice.from_me);
+        assert_eq!(at_alice.id, at_bob.id, "both copies are the same message");
+
+        // Someone else cannot open it.
+        assert!(open_with(&Keys::generate(), &for_bob).is_err());
+    }
+
+    #[test]
+    fn reply_and_reaction_round_trip() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let target = EventId::from_byte_array([0; 32]);
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, "answer")
+            .tag(Tag::custom("p", [bob.public_key().to_hex()]))
+            .tag(Tag::custom("e", [target.to_hex()]))
+            .finalize_unsigned(alice.public_key());
+        let wrap = GiftWrapBuilder::new(bob.public_key(), rumor).finalize(&alice).unwrap();
+        let dm = open_with(&bob, &wrap).unwrap();
+        assert_eq!(dm.reply_to, Some(target));
+        assert!(dm.react_to.is_none());
+
+        let rumor = EventBuilder::new(Kind::Reaction, "🔥")
+            .tag(Tag::custom("e", [target.to_hex()]))
+            .tag(Tag::custom("p", [bob.public_key().to_hex()]))
+            .tag(Tag::custom("k", ["14"]))
+            .finalize_unsigned(alice.public_key());
+        let wrap = GiftWrapBuilder::new(bob.public_key(), rumor).finalize(&alice).unwrap();
+        let dm = open_with(&bob, &wrap).unwrap();
+        assert_eq!(dm.react_to, Some(target));
+        assert_eq!(dm.text, "🔥");
+    }
+
+    #[test]
+    fn legacy_dm() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let secret = nip04::encrypt(alice.secret_key(), &bob.public_key(), "old style").unwrap();
+        let event = EventBuilder::new(Kind::Custom(LEGACY_DM), secret)
+            .tag(Tag::custom("p", [bob.public_key().to_hex()]))
+            .finalize(&alice)
+            .unwrap();
+        let at_bob = open_with(&bob, &event).unwrap();
+        assert_eq!(at_bob.text, "old style");
+        assert!(at_bob.legacy);
+        let at_alice = open_with(&alice, &event).unwrap();
+        assert!(at_alice.from_me);
+        assert_eq!(at_alice.peer, bob.public_key());
+    }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Calls: room tickets (pyramid's LiveKit) and direct-call signals     */
+/* ------------------------------------------------------------------ */
+
+/// A LiveKit ticket for a group's voice room: the relay hands it out at
+/// /.well-known/nip29/livekit/<group> to a request signed with NIP-98.
+pub async fn voice_ticket(group: GroupRef) -> Result<(String, String), String> {
+    use base64::Engine as _;
+    let base = group.relay.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
+    let url = format!("{}/.well-known/nip29/livekit/{}", base.trim_end_matches('/'), group.id);
+    let auth = sign(
+        EventBuilder::new(Kind::HttpAuth, "")
+            .tag(Tag::custom("u", [url.clone()]))
+            .tag(Tag::custom("method", ["GET"])),
+    )
+    .await?;
+    let header = format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(auth.as_json()));
+    let response = crate::media::http().get(&url).header("Authorization", header).timeout(Duration::from_secs(15)).send().await.map_err(|e| e.to_string())?;
+    let status = response.status();
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    if status.as_u16() == 404 {
+        return Err(crate::tr("This group has no voice room (the relay does not offer one).", "Diese Gruppe hat keinen Sprachraum (das Relay bietet keinen an).").into());
+    }
+    if !status.is_success() {
+        return Err(format!("{status}: {}", body.chars().take(200).collect::<String>()));
+    }
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let server = v.get("server_url").or_else(|| v.get("url")).and_then(|s| s.as_str()).ok_or("no server_url")?;
+    let token = v.get("participant_token").or_else(|| v.get("token")).and_then(|s| s.as_str()).ok_or("no participant_token")?;
+    Ok((server.to_string(), token.to_string()))
+}
+
+/// Sends a call signal to someone: NIP-44 encrypted, ephemeral (kind 25050),
+/// to their DM inbox and my relays. Expires after a minute.
+pub async fn send_call_signal(peer: PublicKey, json: String, my_relays: Vec<String>) -> Result<(), String> {
+    let (signer, _) = signer()?;
+    let content = signer.nip44_encrypt_async(&peer, &json).await.map_err(|e| e.to_string())?;
+    let expires = Timestamp::from(Timestamp::now().as_secs() + 60);
+    let event = sign(
+        EventBuilder::new(Kind::Custom(crate::calls::SIGNAL_KIND), content)
+            .tag(Tag::public_key(peer))
+            .tag(Tag::expiration(expires)),
+    )
+    .await?;
+    let mut relays = inbox_of(peer).await;
+    for r in my_relays {
+        if !relays.contains(&r) {
+            relays.push(r);
+        }
+    }
+    let client = &net().dm;
+    ensure(client, &relays).await;
+    let out = client.send_event(&event).to(relays.iter().map(String::as_str)).await.map_err(|e| e.to_string())?;
+    if out.success.is_empty() { Err("no relay took the call signal".into()) } else { Ok(()) }
+}
+
+/// The JSON inside a call signal, and who sent it.
+pub async fn open_call_signal(event: Event) -> Result<(PublicKey, String), String> {
+    let (signer, _) = signer()?;
+    let plain = signer.nip44_decrypt_async(&event.pubkey, &event.content).await.map_err(|e| e.to_string())?;
+    Ok((event.pubkey, plain))
+}
+
+/// For the console: every relay of the three clients with its state.
+pub async fn relay_report() -> Vec<String> {
+    let n = net();
+    let mut lines = vec![format!("  {:<34} {:<12} {:>7} {:>9} {:>9}  {}", "relay", "state", "ping", "down", "up", "ok/tries")];
+    for (name, client) in [("general", &n.general), ("groups", &n.groups), ("dm", &n.dm)] {
+        let relays = client.relays().all().await;
+        lines.push(format!("[{name}] {} relays", relays.len()));
+        let mut list: Vec<_> = relays.into_iter().collect();
+        list.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        for (url, relay) in list {
+            let s = relay.stats();
+            let ping = s.latency().map(|d| format!("{} ms", d.as_millis())).unwrap_or_else(|| "–".into());
+            lines.push(format!(
+                "  {:<34} {:<12} {:>7} ↓{:>8} ↑{:>8}  {}/{}",
+                url.as_str(),
+                relay.status().to_string(),
+                ping,
+                human_bytes(s.bytes_received()),
+                human_bytes(s.bytes_sent()),
+                s.success(),
+                s.attempts()
+            ));
+        }
+    }
+    lines
+}
+
+/// For the console: connect every relay again.
+pub async fn reconnect_all() -> Vec<String> {
+    let n = net();
+    for client in [&n.general, &n.groups, &n.dm] {
+        client.connect().await;
+    }
+    crate::console::info("net", "reconnect asked from the console");
+    vec!["ok".into()]
+}
+
+fn human_bytes(b: usize) -> String {
+    match b {
+        0..1024 => format!("{b} B"),
+        1024..1_048_576 => format!("{:.1} kB", b as f64 / 1024.0),
+        _ => format!("{:.1} MB", b as f64 / 1_048_576.0),
+    }
+}

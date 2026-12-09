@@ -1,0 +1,4 @@
+[env]
+# libwebrtc (calls) is built against libc++ and needs clang on Linux.
+CXX_x86_64_unknown_linux_gnu = "clang++"
+CC_x86_64_unknown_linux_gnu = "clang"
