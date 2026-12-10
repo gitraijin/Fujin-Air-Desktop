@@ -220,6 +220,9 @@ struct App {
     thread_ids: Vec<EventId>,
     /// Newest pictures of the muted videos playing in the thread / reader.
     inline_frames: HashMap<String, (u64, image::Handle)>,
+    /// Uploaded inline frames (kept until the next one is ready, see frame_alloc).
+    inline_allocs: HashMap<String, iced::widget::image::Allocation>,
+    inline_pending: HashSet<String>,
     /// Feed videos on screen now, in the order they came into view.
     feed_videos: Vec<String>,
     /// Notes quoted with nostr:note/nevent, fetched for their quote cards.
@@ -771,6 +774,7 @@ enum Message {
     Console(console::ConsoleMsg),
     /// Time to fetch new pictures of the muted inline videos.
     InlineTick,
+    InlineReady(String, u64, Option<iced::widget::image::Allocation>),
     /// A video card scrolled into view (true) or out of it.
     VideoSeen(String, bool),
     SetFeedVideos(bool),
@@ -2663,11 +2667,27 @@ impl App {
                 let wanted = self.inline_wanted();
                 inline_video::sync(&wanted);
                 self.inline_frames.retain(|u, _| wanted.contains(u));
+                self.inline_allocs.retain(|u, _| wanted.contains(u));
+                let mut tasks = Vec::new();
                 for url in &wanted {
+                    if self.inline_pending.contains(url) {
+                        continue;
+                    }
                     let seen = self.inline_frames.get(url).map(|(s, _)| *s).unwrap_or(0);
                     if let Some((w, h, rgba, seq)) = inline_video::frame(url, seen) {
-                        self.inline_frames.insert(url.clone(), (seq, image::Handle::from_rgba(w, h, rgba)));
+                        // Shown only once uploaded: no black flicker.
+                        self.inline_pending.insert(url.clone());
+                        let u = url.clone();
+                        tasks.push(iced::widget::image::allocate(image::Handle::from_rgba(w, h, rgba)).map(move |r| Message::InlineReady(u.clone(), seq, r.ok())));
                     }
+                }
+                return Task::batch(tasks);
+            }
+            Message::InlineReady(url, seq, alloc) => {
+                self.inline_pending.remove(&url);
+                if let Some(a) = alloc.filter(|_| self.inline_wanted().contains(&url)) {
+                    self.inline_frames.insert(url.clone(), (seq, a.handle().clone()));
+                    self.inline_allocs.insert(url, a);
                 }
             }
             Message::Snip(m) => return self.update_snip(m),

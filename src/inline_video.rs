@@ -52,19 +52,7 @@ mod imp {
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    let caps = sample.caps().ok_or(gst::FlowError::Error)?;
-                    let st = caps.structure(0).ok_or(gst::FlowError::Error)?;
-                    let width = st.get::<i32>("width").map_err(|_| gst::FlowError::Error)? as u32;
-                    let height = st.get::<i32>("height").map_err(|_| gst::FlowError::Error)? as u32;
-                    let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    let stride = map.len() / height.max(1) as usize;
-                    let row = width as usize * 4;
-                    let rgba = if stride == row {
-                        map.as_slice().to_vec()
-                    } else {
-                        map.as_slice().chunks(stride).flat_map(|r| r[..row.min(r.len())].to_vec()).collect()
-                    };
+                    let Some((width, height, rgba)) = crate::player::rgba_of(&sample) else { return Ok(gst::FlowSuccess::Ok) };
                     seq += 1;
                     *out.lock().unwrap() = Some(Frame { width, height, rgba, seq });
                     Ok(gst::FlowSuccess::Ok)

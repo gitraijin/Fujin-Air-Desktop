@@ -10,7 +10,7 @@ default = ["calls", "media"]
 calls = ["dep:livekit", "dep:cpal", "dep:nnnoiseless"]
 # Live streams, music, podcasts and videos in the app (GStreamer; needs
 # gstreamer1-devel and gstreamer1-plugins-base-devel to build).
-media = ["dep:gstreamer", "dep:gstreamer-app"]
+media = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -20,6 +20,7 @@ cpal = { version = "0.18", optional = true }
 futures = "0.3"
 gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
+gstreamer-video = { version = "0.25", optional = true }
 livekit = { version = "0.13", features = ["rustls-tls-webpki-roots"], optional = true }
 nnnoiseless = { version = "0.5", optional = true }
 directories = "6"

@@ -47,6 +47,33 @@ pub fn demo_url(url: &str) -> String {
 /// Media playback works in this build.
 pub const AVAILABLE: bool = cfg!(feature = "media");
 
+/// The RGBA pixels of a sample, rows packed tightly. Reads the real row
+/// stride from the video meta (decoders, above all on Windows, pad rows and
+/// add lines at the bottom; guessing from the buffer size gave pictures of
+/// the wrong size, which were not drawn at all). None if anything is off.
+#[cfg(feature = "media")]
+pub fn rgba_of(sample: &gstreamer::Sample) -> Option<(u32, u32, Vec<u8>)> {
+    use gstreamer_video as gst_video;
+    use gst_video::prelude::*;
+    let caps = sample.caps()?;
+    let info = gst_video::VideoInfo::from_caps(caps).ok()?;
+    let buffer = sample.buffer()?;
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info).ok()?;
+    let (w, h) = (frame.width() as usize, frame.height() as usize);
+    let stride = *frame.plane_stride().first()? as usize;
+    let data = frame.plane_data(0).ok()?;
+    let row = w * 4;
+    if stride < row || data.len() < stride * (h - 1) + row {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(row * h);
+    for y in 0..h {
+        rgba.extend_from_slice(&data[y * stride..y * stride + row]);
+    }
+    Some((w as u32, h as u32, rgba))
+}
+
+
 #[cfg(feature = "media")]
 mod imp {
     use std::sync::{Arc, Mutex, OnceLock};
@@ -79,6 +106,9 @@ mod imp {
     fn trace(what: impl std::fmt::Display) {
         if std::env::var("FUJIN_DEBUG_MEDIA").is_ok() {
             eprintln!("MEDIA {what}");
+            // Also into the console log (and FUJIN_LOG_FILE): Windows has no stderr.
+            crate::console::info("player", what.to_string());
+            return;
         }
         if crate::console::enabled(crate::console::Level::Debug) {
             crate::console::debug("player", what.to_string());
@@ -104,19 +134,9 @@ mod imp {
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    let caps = sample.caps().ok_or(gst::FlowError::Error)?;
-                    let st = caps.structure(0).ok_or(gst::FlowError::Error)?;
-                    let width = st.get::<i32>("width").map_err(|_| gst::FlowError::Error)? as u32;
-                    let height = st.get::<i32>("height").map_err(|_| gst::FlowError::Error)? as u32;
-                    let buffer = sample.buffer().ok_or(gst::FlowError::Error)?;
-                    let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    // Rows may be padded: copy row by row when they are.
-                    let stride = map.len() / height.max(1) as usize;
-                    let row = width as usize * 4;
-                    let rgba = if stride == row {
-                        map.as_slice().to_vec()
-                    } else {
-                        map.as_slice().chunks(stride).flat_map(|r| r[..row.min(r.len())].to_vec()).collect()
+                    let Some((width, height, rgba)) = super::rgba_of(&sample) else {
+                        trace("frame skipped: unreadable layout");
+                        return Ok(gst::FlowSuccess::Ok);
                     };
                     seq += 1;
                     if seq == 1 || seq % 300 == 0 {

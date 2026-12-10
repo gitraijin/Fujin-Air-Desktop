@@ -58,6 +58,7 @@ pub enum MediaMsg {
     Volume(f32),
     Tick,
     FrameTick,
+    FrameReady(Option<iced::widget::image::Allocation>),
     HideFloat,
     ShowProfile(PublicKey),
     Back,
@@ -112,6 +113,11 @@ pub struct MediaUi {
     pub state: player::State,
     pub frame: Option<image::Handle>,
     pub frame_seq: u64,
+    /// Keeps the shown frame in GPU memory; a new frame replaces it only
+    /// once it is uploaded (else software rendering flickers black).
+    pub frame_alloc: Option<iced::widget::image::Allocation>,
+    /// A frame is being uploaded: no new one until it is done.
+    pub frame_pending: bool,
     pub volume: Option<f32>,
     pub float_hidden: bool,
     pub profile: Option<PublicKey>,
@@ -271,6 +277,7 @@ impl App {
                         }
                         self.media.state = player::State { playing: true, buffering: true, ..Default::default() };
                         self.media.frame = None;
+                        self.media.frame_alloc = None;
                         self.media.frame_seq = 0;
                         self.media.float_hidden = false;
                         self.media.error_shown = None;
@@ -291,6 +298,7 @@ impl App {
                 player::stop();
                 self.media.now = None;
                 self.media.frame = None;
+                self.media.frame_alloc = None;
                 self.media.state = player::State::default();
             }
             MediaMsg::SeekBy(s) => player::seek_by(s),
@@ -314,9 +322,21 @@ impl App {
                 }
             }
             MediaMsg::FrameTick => {
+                if self.media.frame_pending {
+                    return Task::none();
+                }
                 if let Some((w, h, rgba, seq)) = player::frame(self.media.frame_seq) {
-                    self.media.frame = Some(image::Handle::from_rgba(w, h, rgba));
                     self.media.frame_seq = seq;
+                    self.media.frame_pending = true;
+                    return iced::widget::image::allocate(image::Handle::from_rgba(w, h, rgba)).map(|r| Message::Media(MediaMsg::FrameReady(r.ok())));
+                }
+            }
+            MediaMsg::FrameReady(alloc) => {
+                self.media.frame_pending = false;
+                // Stopped meanwhile: keep it empty.
+                if let Some(a) = alloc.filter(|_| self.media.now.is_some()) {
+                    self.media.frame = Some(a.handle().clone());
+                    self.media.frame_alloc = Some(a);
                 }
             }
             MediaMsg::HideFloat => self.media.float_hidden = true,
