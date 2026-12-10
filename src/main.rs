@@ -716,6 +716,8 @@ enum Message {
     Repost(Box<Event>),
     Reposted(EventId, Result<Event, String>),
     OpenThread(EventId),
+    /// Scroll the thread to the reply it was opened from.
+    ThreadJump,
     ThreadWatched(Result<SubscriptionId, String>),
     CloseThread,
     ThreadComposer(iced::widget::text_editor::Action),
@@ -1378,6 +1380,24 @@ impl App {
         // way, and a fast relay's first answers are not dropped).
         let sub = SubscriptionId::generate();
         self.feeds.entry(tab).or_default().sub = Some(sub.clone());
+        // nostr-sdk hands every event out once per run: what another feed (or
+        // a profile, a thread) already got never comes to this REQ. Take it
+        // from what is here.
+        let kinds = [Kind::TextNote, Kind::Repost, Kind::LongFormTextNote, Kind::Custom(21), Kind::Custom(22)];
+        let known: Vec<Event> = match tab {
+            feed::Tab::Circle => {
+                let mut authors: HashSet<PublicKey> = self.contacts.as_ref().map(groups::parse_people).unwrap_or_default().into_iter().collect();
+                authors.extend(self.me());
+                self.notes.values().filter(|e| kinds.contains(&e.kind) && authors.contains(&e.pubkey)).cloned().collect()
+            }
+            feed::Tab::All => {
+                let other: Vec<EventId> = self.feeds.get(&feed::Tab::Circle).map(|f| f.shown.clone()).unwrap_or_default();
+                other.iter().filter_map(|id| self.notes.get(id)).cloned().collect()
+            }
+        };
+        for e in known {
+            self.add_note(tab, e);
+        }
         Task::perform(net::watch_general_as(sub, filters, self.feed_relays()), move |r| Message::FeedWatched(tab, r))
     }
 
@@ -1717,7 +1737,11 @@ impl App {
                 shown.extend(self.thread_ids.iter().copied());
                 shown.extend(self.thread_root);
             }
-            Section::Profile => shown.extend(self.media.profile_notes.iter().take(80).copied()),
+            Section::Profile => {
+                shown.extend(self.media.profile_notes.iter().take(80).copied());
+                shown.extend(self.thread_ids.iter().copied());
+                shown.extend(self.thread_root);
+            }
             _ => return Task::none(),
         }
         for id in shown {
@@ -2662,6 +2686,10 @@ impl App {
                 if on {
                     self.feed_videos.push(url);
                 }
+                // Old entries of other lists (see inline_wanted) need no keeping.
+                if self.feed_videos.len() > 40 {
+                    self.feed_videos.drain(..self.feed_videos.len() - 40);
+                }
             }
             Message::InlineTick => {
                 let wanted = self.inline_wanted();
@@ -3364,15 +3392,32 @@ impl App {
                 for n in known {
                     self.add_thread_note(n);
                 }
+                // Scroll to the clicked reply once the thread has filled up.
+                let jump = if id != root {
+                    Task::batch([500u64, 1500, 4000].map(|ms| Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Message::ThreadJump)))
+                } else {
+                    Task::none()
+                };
                 return match old {
-                    Some(s) => Task::batch([Task::future(net::unwatch_general(s)).discard(), watch]),
-                    None => watch,
+                    Some(s) => Task::batch([Task::future(net::unwatch_general(s)).discard(), watch, jump]),
+                    None => Task::batch([watch, jump]),
                 };
             }
             Message::ThreadWatched(res) => match res {
                 Ok(id) => self.thread_sub = Some(id),
                 Err(e) => self.notice = Some(e),
             },
+            Message::ThreadJump => {
+                let (Some(target), Some(root)) = (self.thread_target, self.thread_root) else { return Task::none() };
+                if target == root {
+                    return Task::none();
+                }
+                let shown: Vec<EventId> = self.thread_ids.iter().copied().filter(|id| self.notes.get(id).is_some_and(|e| self.passes_filter(e))).collect();
+                let Some(at) = shown.iter().position(|id| *id == target) else { return Task::none() };
+                // The root card sits above the replies: count it as one more.
+                let y = (at + 1) as f32 / shown.len().max(1) as f32;
+                return iced::widget::operation::snap_to("thread_scroll", iced::widget::scrollable::RelativeOffset { x: 0.0, y: y.clamp(0.0, 1.0) });
+            }
             Message::CloseThread => {
                 self.thread_target = None;
                 self.thread_root = None;
@@ -3729,6 +3774,20 @@ impl App {
                 if self.thread_root.is_some() && feed::thread_refs(&event).0 == self.thread_root {
                     self.add_thread_note((*event).clone());
                 }
+                // Same for the other feed: a friend's note that came through
+                // "All" belongs into "My circle" too (and the other way).
+                let other = match tab {
+                    feed::Tab::All => feed::Tab::Circle,
+                    feed::Tab::Circle => feed::Tab::All,
+                };
+                let wanted = match other {
+                    feed::Tab::Circle => self.me() == Some(event.pubkey) || self.follows(&event.pubkey),
+                    feed::Tab::All => true,
+                };
+                if wanted && self.feeds.get(&other).is_some_and(|f| f.sub.is_some()) {
+                    self.add_note(other, (*event).clone());
+                }
+                self.add_profile_note(&event);
                 self.add_note(tab, *event);
             }
             NetEvent::Event { sub, event, .. } if self.thread_sub.as_ref() == Some(&sub) => self.add_thread_note(*event),
@@ -4036,7 +4095,19 @@ impl App {
             Section::Notifications => row![self.view_rail(), self.view_notif_side(), self.view_notifications()],
             Section::Live => row![self.view_rail(), self.view_home_side(), self.view_live()],
             Section::Music => row![self.view_rail(), self.view_home_side(), self.view_music()],
-            Section::Profile => row![self.view_rail(), self.view_home_side(), self.view_profile()],
+            Section::Profile => {
+                // A thread opened from a profile opens beside it (as in the feed).
+                let narrow = self.layout_width() < 1150.0;
+                let mut r = row![self.view_rail()];
+                if !(narrow && self.thread_root.is_some()) {
+                    r = r.push(self.view_home_side());
+                }
+                r = r.push(self.view_profile());
+                if self.thread_root.is_some() {
+                    r = r.push(media_ui::splitter(self.media.thread_resizing, Message::Media(media_ui::MediaMsg::ThreadResizeStart))).push(self.view_thread());
+                }
+                r
+            }
             Section::Reader => row![self.view_rail(), self.view_home_side(), self.view_reading()],
             Section::Console => row![self.view_rail(), self.view_console()],
             Section::Feed => {
@@ -5627,6 +5698,11 @@ impl App {
     }
 
     fn note_card<'a>(&'a self, event: &'a Event, inner: Option<Event>) -> Element<'a, Message> {
+        self.note_card_in(event, inner, false)
+    }
+
+    /// `in_thread`: shown inside the thread panel (no "go to the thread" line).
+    fn note_card_in<'a>(&'a self, event: &'a Event, inner: Option<Event>, in_thread: bool) -> Element<'a, Message> {
         let mut col = Column::new().spacing(4).width(Length::Fill);
         if inner.is_some() {
             col = col.push(
@@ -5655,8 +5731,19 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
         col = col.push(head);
-        if feed::is_reply(&note) {
-            col = col.push(text(tr("↪ reply in a thread", "↪ Antwort in einem Thread")).size(12).color(style::muted()));
+        if feed::is_reply(&note) && !in_thread {
+            // Who it answers (when that note is here), and a jump into the thread.
+            let parent = feed::thread_refs(&note).1.and_then(|p| self.notes.get(&p).or_else(|| self.quoted.get(&p)));
+            let label = match parent {
+                Some(p) => format!("↪ {} {} · {}", tr("Reply to", "Antwort an"), self.name(&p.pubkey), tr("go to the thread", "zum Thread")),
+                None => format!("↪ {} · {}", tr("Reply in a thread", "Antwort in einem Thread"), tr("go to the thread", "zum Thread")),
+            };
+            col = col.push(
+                button(text(label).size(12).color(style::lilac()))
+                    .padding([1, 0])
+                    .style(style::ghost)
+                    .on_press(Message::OpenThread(note.id)),
+            );
         }
         let id = note.id;
         if article {
@@ -5792,7 +5879,7 @@ impl App {
             return Vec::new();
         }
         let mut notes: Vec<&Event> = Vec::new();
-        if self.section == Section::Feed
+        if matches!(self.section, Section::Feed | Section::Profile)
             && let Some(root) = self.thread_root
         {
             notes.extend(std::iter::once(root).chain(self.thread_ids.iter().copied()).filter_map(|id| self.notes.get(&id)));
@@ -5813,9 +5900,25 @@ impl App {
         }
         // Videos in the feed that are on screen, like on the phone (also while
         // the big player or the video window plays something else).
-        if self.section == Section::Feed && !self.settings.feed_videos_still {
+        if matches!(self.section, Section::Feed | Section::Profile) && !self.settings.feed_videos_still {
+            // Only cards of the list shown now: a tab switch drops old cards
+            // without telling, and their videos would take the free places.
+            let ids: Vec<EventId> = match self.section {
+                Section::Feed => self.feeds.get(&self.feed_tab).map(|f| f.shown.iter().take(200).copied().collect()).unwrap_or_default(),
+                _ => self.media.profile_notes.iter().take(200).copied().collect(),
+            };
+            let mut here: HashSet<String> = HashSet::new();
+            for e in ids.iter().filter_map(|id| self.notes.get(id)) {
+                let note = feed::reposted(e).unwrap_or_else(|| e.clone());
+                here.extend(feed::event_videos(&note));
+                for (q, _) in feed::quoted_refs(&note.content) {
+                    if let Some(qe) = self.quoted.get(&q).or_else(|| self.notes.get(&q)) {
+                        here.extend(feed::event_videos(qe));
+                    }
+                }
+            }
             for u in &self.feed_videos {
-                if Some(u.as_str()) != playing && !urls.contains(u) && !feed::is_video_page(u) {
+                if here.contains(u) && Some(u.as_str()) != playing && !urls.contains(u) && !feed::is_video_page(u) {
                     urls.push(u.clone());
                 }
             }
@@ -5897,7 +6000,7 @@ impl App {
             .align_y(Alignment::Center),
         );
         match self.thread_root.and_then(|r| self.notes.get(&r)) {
-            Some(root) => col = col.push(self.note_card(root, None)),
+            Some(root) => col = col.push(self.note_card_in(root, None, true)),
             None => col = col.push(text(tr("Loading the start of the thread…", "Anfang des Threads wird geladen …")).size(13).color(style::muted())),
         }
         if self.thread_ids.is_empty() {
@@ -5915,7 +6018,16 @@ impl App {
                 if let Some(p) = parent {
                     entry = entry.push(text(format!("↪ {}: {}", self.name(&p.pubkey), excerpt(&self.plain_text(&p.content), 50))).size(11).color(style::muted()));
                 }
-                col = col.push(entry.push(self.note_card(e, None)));
+                let entry = entry.push(self.note_card_in(e, None, true));
+                // The reply the thread was opened from: marked.
+                if self.thread_target == Some(*id) && self.thread_root != Some(*id) {
+                    col = col.push(container(entry).padding(4).style(|_: &Theme| container::Style {
+                        border: iced::Border { radius: 12.0.into(), width: 2.0, color: style::lilac() },
+                        ..Default::default()
+                    }));
+                } else {
+                    col = col.push(entry);
+                }
             }
         }
         if hidden > 0 || (self.show_filtered && !self.thread_ids.is_empty()) {
@@ -5957,7 +6069,7 @@ impl App {
         } else {
             container(Column::new()).into()
         };
-        container(column![kinetic::kinetic(vscroll(col).height(Length::Fill)), bottom]).width(self.thread_width()).height(Length::Fill).style(style::panel_bg).into()
+        container(column![kinetic::kinetic(vscroll(col).id("thread_scroll").height(Length::Fill)), bottom]).width(self.thread_width()).height(Length::Fill).style(style::panel_bg).into()
     }
 
     /// Conversations, newest first.

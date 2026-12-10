@@ -158,6 +158,21 @@ pub struct MediaUi {
 const RATES: [f64; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 0.5, 0.75];
 
 impl App {
+
+    /// A note of the person whose profile is open, sorted in (newest first).
+    pub fn add_profile_note(&mut self, event: &Event) {
+        let kinds = [Kind::TextNote, Kind::Repost, Kind::LongFormTextNote, Kind::Custom(21), Kind::Custom(22)];
+        if self.media.profile != Some(event.pubkey) || !kinds.contains(&event.kind) || self.media.profile_notes.contains(&event.id) {
+            return;
+        }
+        self.want_pictures(&event.content);
+        let id = event.id;
+        let at = event.created_at;
+        self.notes.entry(id).or_insert(event.clone());
+        let notes = &self.notes;
+        let pos = self.media.profile_notes.partition_point(|x| notes.get(x).is_some_and(|n| n.created_at > at));
+        self.media.profile_notes.insert(pos, id);
+    }
     pub fn update_media(&mut self, msg: MediaMsg) -> Task<Message> {
         match msg {
             MediaMsg::ShowLive => {
@@ -357,12 +372,18 @@ impl App {
                 }
                 self.media.profile = Some(pk);
                 self.media.profile_notes.clear();
+                // nostr-sdk hands every event out once per run: notes a feed
+                // or thread already got never reach the profile's REQ.
+                let known: Vec<Event> = self.notes.values().filter(|e| e.pubkey == pk).cloned().collect();
+                for e in &known {
+                    self.add_profile_note(e);
+                }
                 let mut tasks = Vec::new();
                 if let Some(old) = self.media.profile_sub.take() {
                     tasks.push(Task::future(net::unwatch_general(old)).discard());
                 }
                 let filters = vec![
-                    Filter::new().author(pk).kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote]).limit(60),
+                    Filter::new().author(pk).kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote, Kind::Custom(21), Kind::Custom(22)]).limit(60),
                     Filter::new().author(pk).kind(Kind::Custom(discover::STATUS)).limit(2),
                 ];
                 let sub = SubscriptionId::generate();
@@ -709,15 +730,7 @@ impl App {
                 self.add_status(event);
                 return true;
             }
-            if self.media.profile == Some(event.pubkey) && !self.media.profile_notes.contains(&event.id) {
-                self.want_pictures(&event.content);
-                let id = event.id;
-                let at = event.created_at;
-                self.notes.entry(id).or_insert(event.clone());
-                let notes = &self.notes;
-                let pos = self.media.profile_notes.partition_point(|x| notes.get(x).is_some_and(|n| n.created_at > at));
-                self.media.profile_notes.insert(pos, id);
-            }
+            self.add_profile_note(event);
             return true;
         }
         if m.comments_sub.as_ref() == Some(sub) {
