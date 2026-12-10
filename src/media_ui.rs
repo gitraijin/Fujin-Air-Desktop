@@ -1295,7 +1295,8 @@ impl App {
         }
         col = col.push(container(notes).center_x(Length::Fill));
         let _ = name;
-        container(column![head, kinetic::kinetic(vscroll(col.push(space().height(24))).height(Length::Fill))]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
+        let scroll = vscroll(col.push(space().height(24))).id("profile_scroll").on_scroll(move |v| Message::Scrolled(crate::ScrollSpot::Profile(pk), v.absolute_offset().y)).height(Length::Fill);
+        container(column![head, kinetic::kinetic(scroll)]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
     /// The reading view (saved notes and articles) with the phone app's options.

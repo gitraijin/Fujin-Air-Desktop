@@ -225,6 +225,14 @@ struct App {
     inline_pending: HashSet<String>,
     /// Feed videos on screen now, in the order they came into view.
     feed_videos: Vec<String>,
+    /// Where each list was scrolled to (absolute y), to come back to it after
+    /// a profile, the reader or a thread: leaving a page drops iced's own state.
+    feed_offsets: HashMap<feed::Tab, f32>,
+    profile_offset: Option<(PublicKey, f32)>,
+    chat_offsets: HashMap<GroupRef, f32>,
+    /// Right after a page change a rebuilt list reports offset 0: ignored
+    /// until then, or it would overwrite the place to go back to.
+    scroll_hold: Option<std::time::Instant>,
     /// Notes quoted with nostr:note/nevent, fetched for their quote cards.
     quoted: HashMap<EventId, Event>,
     quote_asked: HashSet<EventId>,
@@ -452,6 +460,14 @@ enum GroupField {
     CustomId,
     Relay,
     PrivateList,
+}
+
+/// A list whose scroll position is kept (see `App::feed_offsets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollSpot {
+    Feed(feed::Tab),
+    Profile(PublicKey),
+    Chat,
 }
 
 /// Switches on the "Tray & start" settings page.
@@ -780,6 +796,8 @@ enum Message {
     /// A video card scrolled into view (true) or out of it.
     VideoSeen(String, bool),
     SetFeedVideos(bool),
+    Scrolled(ScrollSpot, f32),
+    RestoreScroll,
     Quoted(Vec<Event>),
     Snip(snip::SnipMsg),
     NotifWatched(Option<SubscriptionId>),
@@ -1836,9 +1854,47 @@ impl App {
 
     /// One step of the app: the update, then the tray catches up.
     fn step(&mut self, message: Message) -> Task<Message> {
+        let before = self.page_key();
         let task = self.update(message);
         self.sync_tray();
+        // Back on a list (feed tab, profile, chat): where it was scrolled to.
+        if self.page_key() != before {
+            self.scroll_hold = Some(std::time::Instant::now());
+            // Twice: once the page is built, once more after late layout.
+            let later = Task::batch([60u64, 250].map(|ms| Task::perform(tokio::time::sleep(Duration::from_millis(ms)), |_| Message::RestoreScroll)));
+            return Task::batch([task, later]);
+        }
         task
+    }
+
+    /// What page is shown: a change means a list may have to be scrolled back.
+    fn page_key(&self) -> (Section, feed::Tab, Option<GroupRef>, Option<PublicKey>, bool) {
+        (self.section, self.feed_tab, self.group.clone(), self.media.profile, self.overlay.is_some())
+    }
+
+    /// Scrolls the list on screen back to where it was left.
+    fn restore_scroll(&self) -> Task<Message> {
+        use iced::widget::scrollable::AbsoluteOffset;
+        match self.section {
+            // Both tabs (and all profiles) share one scroll area: no position
+            // known means the top, not where the other list was.
+            Section::Feed => {
+                let y = self.feed_offsets.get(&self.feed_tab).copied().unwrap_or(0.0);
+                iced::widget::operation::scroll_to("feed", AbsoluteOffset { x: 0.0, y })
+            }
+            Section::Profile => {
+                let y = match (self.profile_offset, self.media.profile) {
+                    (Some((pk, y)), Some(now)) if pk == now => y,
+                    _ => 0.0,
+                };
+                iced::widget::operation::scroll_to("profile_scroll", AbsoluteOffset { x: 0.0, y })
+            }
+            Section::Groups => match self.group.as_ref().and_then(|g| self.chat_offsets.get(g)) {
+                Some(&y) if y > 0.0 => iced::widget::operation::scroll_to("chat_scroll", AbsoluteOffset { x: 0.0, y }),
+                _ => Task::none(),
+            },
+            _ => Task::none(),
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -2677,6 +2733,19 @@ impl App {
                     }
                 }
             }
+            Message::Scrolled(..) if self.scroll_hold.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) => {}
+            Message::Scrolled(spot, y) => match spot {
+                ScrollSpot::Feed(tab) => {
+                    self.feed_offsets.insert(tab, y);
+                }
+                ScrollSpot::Profile(pk) => self.profile_offset = Some((pk, y)),
+                ScrollSpot::Chat => {
+                    if let Some(g) = self.group.clone() {
+                        self.chat_offsets.insert(g, y);
+                    }
+                }
+            },
+            Message::RestoreScroll => return self.restore_scroll(),
             Message::SetFeedVideos(on) => {
                 self.settings.feed_videos_still = !on;
                 store::save_settings(&self.settings);
@@ -4099,9 +4168,7 @@ impl App {
                 // A thread opened from a profile opens beside it (as in the feed).
                 let narrow = self.layout_width() < 1150.0;
                 let mut r = row![self.view_rail()];
-                if !(narrow && self.thread_root.is_some()) {
-                    r = r.push(self.view_home_side());
-                }
+                r = r.push(if narrow && self.thread_root.is_some() { space().width(0).into() } else { self.view_home_side() });
                 r = r.push(self.view_profile());
                 if self.thread_root.is_some() {
                     r = r.push(media_ui::splitter(self.media.thread_resizing, Message::Media(media_ui::MediaMsg::ThreadResizeStart))).push(self.view_thread());
@@ -4113,9 +4180,10 @@ impl App {
             Section::Feed => {
                 let narrow = self.layout_width() < 1150.0;
                 let mut r = row![self.view_rail()];
-                if !(narrow && self.thread_root.is_some()) {
-                    r = r.push(self.view_home_side());
-                }
+                // The side column gives way to the thread on narrow windows; an
+                // empty slot keeps the feed where it was in the widget tree
+                // (else iced forgets its scroll position).
+                r = r.push(if narrow && self.thread_root.is_some() { space().width(0).into() } else { self.view_home_side() });
                 r = r.push(self.view_feed());
                 if self.thread_root.is_some() {
                     // Drag the bar to make the thread wider or narrower.
@@ -4721,7 +4789,9 @@ impl App {
             }
             list = list.push(self.system_line(s));
         }
-        let messages = kinetic::kinetic(vscroll(list).id("chat_scroll").anchor_bottom().height(Length::Fill).width(Length::Fill));
+        let messages = kinetic::kinetic(
+            vscroll(list).id("chat_scroll").anchor_bottom().on_scroll(|v| Message::Scrolled(ScrollSpot::Chat, v.absolute_offset().y)).height(Length::Fill).width(Length::Fill),
+        );
 
         // Composer. Every slot above the input is always there (empty when
         // unused): Iced keeps widget state, focus included, by position, so a
@@ -5656,7 +5726,9 @@ impl App {
                 .padding(10),
             );
         }
-        let notes = kinetic::kinetic(vscroll(list).id("feed").height(Length::Fill).width(Length::Fill));
+        let notes = kinetic::kinetic(
+            vscroll(list).id("feed").on_scroll(move |v| Message::Scrolled(ScrollSpot::Feed(tab), v.absolute_offset().y)).height(Length::Fill).width(Length::Fill),
+        );
         container(column![top, notes]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
