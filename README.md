@@ -82,15 +82,18 @@ media: `cargo run --release --no-default-features`.
 
 ## Windows
 
-Releases are built with MSVC on a Windows machine, because the prebuilt
-libwebrtc for calls exists only for MSVC: `scripts/build-windows-msvc.sh`
-(copies the sources to the build machine, builds with `--features calls`,
-fetches `fujin-air-<version>-<commit>-windows-x64.exe` into `dist/`). The
-C runtime is linked statically (`.cargo/config.toml`), so only Windows' own
-DLLs are needed. The live/music player (GStreamer) is not in the Windows
-build yet. A quick build without calls (no sound) works on Linux with MinGW:
-`scripts/build-windows.sh`. On machines without a working GPU driver (some
-VMs), start it with `ICED_BACKEND=tiny-skia` for software rendering.
+Releases are built with MSVC on a Windows machine (the prebuilt libwebrtc for
+calls exists only for MSVC) with GStreamer's MSVC x86_64 package installed in
+`C:\gstreamer` (1.28, "full" install, it brings pkg-config):
+`scripts/build-windows-msvc.sh` copies the sources over, builds with calls and
+the player, and fetches the .exe into `dist/`. Then
+`scripts/package-windows.sh <exe> <gstreamer copy>` makes
+`fujin-air-desktop-<version>-<commit>-windows-x64.zip`: the app, the
+GStreamer plugins playback needs and every DLL they import (about 63 MB, no
+installation; the app points GStreamer at its own folder at start). The C
+runtime is linked statically. A quick build without calls and player works on
+Linux with MinGW: `scripts/build-windows.sh`. On machines without a GPU the
+app renders in software (DX12 WARP).
 
 ## Testing without public relays
 

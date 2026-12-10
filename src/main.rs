@@ -65,6 +65,8 @@ const MENU_WIDTH: f32 = 250.0;
 const QUICK_EMOJI: [&str; 16] = ["👍", "😍", "😂", "🔥", "🎉", "🙏", "😮", "😢", "👀", "🚀", "💯", "🤙", "😁", "🤔", "👏", "💜"];
 
 pub fn main() -> iced::Result {
+    #[cfg(all(windows, feature = "media"))]
+    bundled_gstreamer();
     // First: everything logged from here on shows in the console (F12).
     console::init();
     fonts::use_bitmap_emoji();
@@ -6914,4 +6916,35 @@ pub fn open_url(raw: &str) {
     } else {
         std::process::Command::new("xdg-open").arg(&url).spawn()
     };
+}
+
+/// Windows: GStreamer comes in the app's folder (DLLs beside the .exe,
+/// plugins in lib\gstreamer-1.0). Point GStreamer, GIO and TLS there before
+/// any thread starts, so an installed GStreamer or old registry never mixes in.
+#[cfg(all(windows, feature = "media"))]
+fn bundled_gstreamer() {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) else { return };
+    let plugins = dir.join("lib").join("gstreamer-1.0");
+    if !plugins.is_dir() {
+        return;
+    }
+    let registry = directories::ProjectDirs::from("com", "raijin", "fujin-air").map(|d| d.cache_dir().join("gst-registry.bin"));
+    // SAFETY: called first thing in main, before any other thread exists.
+    unsafe {
+        std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", &plugins);
+        std::env::remove_var("GST_PLUGIN_PATH_1_0");
+        std::env::remove_var("GST_PLUGIN_PATH");
+        std::env::set_var("GST_PLUGIN_SCANNER_1_0", dir.join("libexec").join("gstreamer-1.0").join("gst-plugin-scanner.exe"));
+        std::env::set_var("GIO_MODULE_DIR", dir.join("lib").join("gio").join("modules"));
+        let certs = dir.join("etc").join("ssl").join("certs").join("ca-certificates.crt");
+        if certs.is_file() {
+            std::env::set_var("SSL_CERT_FILE", certs);
+        }
+        if let Some(r) = registry {
+            if let Some(p) = r.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            std::env::set_var("GST_REGISTRY_1_0", r);
+        }
+    }
 }

@@ -22,8 +22,30 @@ fn main() {
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |s| {
-                let _ = s.pull_sample();
-                n2.fetch_add(1, Ordering::Relaxed);
+                let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let k = n2.fetch_add(1, Ordering::Relaxed);
+                // SAVE=<file.ppm>: frame 30 as a picture, with its average brightness.
+                if k == 30
+                    && let Ok(path) = std::env::var("SAVE")
+                    && let (Some(caps), Some(buf)) = (sample.caps(), sample.buffer())
+                {
+                    let st = caps.structure(0).unwrap();
+                    let (w, h) = (st.get::<i32>("width").unwrap() as usize, st.get::<i32>("height").unwrap() as usize);
+                    let map = buf.map_readable().unwrap();
+                    let stride = map.len() / h;
+                    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    let mut sum = 0u64;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let p = &map[y * stride + x * 4..y * stride + x * 4 + 4];
+                            ppm.extend_from_slice(&p[..3]);
+                            sum += p[0] as u64 + p[1] as u64 + p[2] as u64;
+                            if x == w / 2 && y == h / 2 { println!("center RGBA {:?}", p); }
+                        }
+                    }
+                    std::fs::write(&path, ppm).unwrap();
+                    println!("saved {w}x{h} stride {stride} len {} avg {:.1} caps {caps}", map.len(), sum as f64 / (w * h * 3) as f64);
+                }
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
