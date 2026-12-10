@@ -564,6 +564,10 @@ impl App {
             MediaMsg::External(url) => {
                 player::stop();
                 self.media.now = None;
+                // Only web addresses: anything else could be read as an option.
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return Task::none();
+                }
                 for app in ["mpv", "vlc", "celluloid", "totem"] {
                     if std::process::Command::new(app).arg(&url).spawn().is_ok() {
                         return Task::none();

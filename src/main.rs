@@ -220,6 +220,9 @@ struct App {
     inline_frames: HashMap<String, (u64, image::Handle)>,
     /// Feed videos on screen now, in the order they came into view.
     feed_videos: Vec<String>,
+    /// Notes quoted with nostr:note/nevent, fetched for their quote cards.
+    quoted: HashMap<EventId, Event>,
+    quote_asked: HashSet<EventId>,
     thread_composer: draft::Draft,
     thread_sending: bool,
     reposted: HashSet<EventId>,
@@ -769,6 +772,7 @@ enum Message {
     /// A video card scrolled into view (true) or out of it.
     VideoSeen(String, bool),
     SetFeedVideos(bool),
+    Quoted(Vec<Event>),
     Snip(snip::SnipMsg),
     NotifWatched(Option<SubscriptionId>),
     /// A key pressed (true) or released somewhere: shortcuts, push to talk.
@@ -1695,6 +1699,42 @@ impl App {
         self.session.as_ref().map(|s| s.pubkey)
     }
 
+    /// Quoted notes of what is on screen (feed, thread, profile) that are not
+    /// here yet: one request for all, on the start relays and the hints.
+    fn fetch_quotes(&mut self) -> Task<Message> {
+        let mut ids: Vec<EventId> = Vec::new();
+        let mut relays: Vec<String> = net::bootstrap();
+        let mut shown: Vec<EventId> = Vec::new();
+        match self.section {
+            Section::Feed => {
+                shown.extend(self.feeds.get(&self.feed_tab).map(|f| f.shown.iter().take(80).copied().collect::<Vec<_>>()).unwrap_or_default());
+                shown.extend(self.thread_ids.iter().copied());
+                shown.extend(self.thread_root);
+            }
+            Section::Profile => shown.extend(self.media.profile_notes.iter().take(80).copied()),
+            _ => return Task::none(),
+        }
+        for id in shown {
+            let Some(e) = self.notes.get(&id) else { continue };
+            let note = feed::reposted(e).unwrap_or_else(|| e.clone());
+            for (q, hints) in feed::quoted_refs(&note.content) {
+                if self.notes.contains_key(&q) || self.quoted.contains_key(&q) || !self.quote_asked.insert(q) {
+                    continue;
+                }
+                ids.push(q);
+                for h in hints.into_iter().filter_map(|h| groups::normalize_relay(&h)).take(2) {
+                    if !relays.contains(&h) && relays.len() < 12 {
+                        relays.push(h);
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Task::none();
+        }
+        Task::perform(net::fetch_general(vec![Filter::new().ids(ids)], relays), Message::Quoted)
+    }
+
     fn can_sign(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.can_sign)
     }
@@ -2487,6 +2527,7 @@ impl App {
                 self.save_read();
                 let wanted_status = std::mem::take(&mut self.status_wanted);
                 let statuses = if wanted_status.is_empty() { Task::none() } else { self.fetch_statuses(wanted_status) };
+                let statuses = Task::batch([statuses, self.fetch_quotes()]);
                 if self.wanted.is_empty() {
                     return statuses;
                 }
@@ -2598,6 +2639,14 @@ impl App {
             Message::Call(m) => return self.update_call(m),
             Message::Media(m) => return self.update_media(m),
             Message::Console(m) => return self.update_console(m),
+            Message::Quoted(events) => {
+                for e in events {
+                    if e.verify().is_ok() {
+                        self.want(e.pubkey);
+                        self.quoted.insert(e.id, e);
+                    }
+                }
+            }
             Message::SetFeedVideos(on) => {
                 self.settings.feed_videos_still = !on;
                 store::save_settings(&self.settings);
@@ -2700,18 +2749,7 @@ impl App {
                 self.toast = Some((format!("📋 {}", tr("Copied", "Kopiert")), std::time::Instant::now()));
                 return iced::clipboard::write(value);
             }
-            Message::OpenLink(url) => {
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    // The system browser, as in the phone app; never an embedded one.
-                    let _ = if cfg!(windows) {
-                        std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn()
-                    } else if cfg!(target_os = "macos") {
-                        std::process::Command::new("open").arg(&url).spawn()
-                    } else {
-                        std::process::Command::new("xdg-open").arg(&url).spawn()
-                    };
-                }
-            }
+            Message::OpenLink(url) => open_url(&url),
             Message::MentionUser(pubkey) => {
                 let name = self.name(&pubkey);
                 if !self.picked.iter().any(|(n, _)| *n == name) {
@@ -3272,6 +3310,12 @@ impl App {
                 Err(e) => self.notice = Some(e),
             },
             Message::OpenThread(id) => {
+                // A quoted note becomes a known note when its thread opens.
+                if !self.notes.contains_key(&id)
+                    && let Some(q) = self.quoted.get(&id).cloned()
+                {
+                    self.notes.insert(id, q);
+                }
                 let Some(note) = self.notes.get(&id).cloned() else { return Task::none() };
                 let root = feed::thread_refs(&note).0.unwrap_or(id);
                 let old = self.thread_sub.take();
@@ -5525,6 +5569,41 @@ impl App {
 
     /// One note in a feed or thread. `inner` is the reposted note of a repost.
     /// Right click: menu; double click: thread (an article: the reader).
+    /// A quoted note (nostr:note/nevent) inside a card: author, text, its
+    /// pictures/videos; a click opens its thread.
+    fn quote_card<'a>(&'a self, id: EventId) -> Element<'a, Message> {
+        let Some(q) = self.quoted.get(&id).or_else(|| self.notes.get(&id)) else {
+            let label = if self.quote_asked.contains(&id) { tr("Quoted note (loading or not found)", "Zitierte Notiz (lädt oder nicht gefunden)") } else { tr("Quoted note", "Zitierte Notiz") };
+            return container(text(format!("❝ {label}")).size(12).color(style::muted())).padding([8, 12]).width(Length::Fill).style(style::card).into();
+        };
+        let q = feed::reposted(q).unwrap_or_else(|| q.clone());
+        let mut col = Column::new().spacing(4);
+        col = col.push(
+            row![self.avatar(&q.pubkey, 20), text(self.name(&q.pubkey)).size(13).font(style::MANROPE_BOLD).color(style::person_color(&q.pubkey.to_bytes())), text(time_label(q.created_at)).size(11).color(style::muted())]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        );
+        if let Some(title) = feed::article_title(&q) {
+            col = col.push(text(title).size(14).font(style::MANROPE_BOLD));
+        }
+        let body = feed::without_quotes(&q.content);
+        if feed::looks_like_script(&body) {
+            col = col.push(text(tr("⚠ Contains script code (not run).", "⚠ Enthält Skript-Code (nicht ausgeführt).")).size(12).color(style::danger()));
+        }
+        if q.kind == Kind::LongFormTextNote {
+            col = col.push(text(feed::article_summary(&q)).size(13).color(style::soft()));
+        } else if !body.trim().is_empty() {
+            let cut: String = body.chars().take(400).collect();
+            let more = if body.chars().count() > 400 { "…" } else { "" };
+            col = col.push(self.body_with_pictures(&format!("{}{more}", cut.trim_end()), &media::emoji_tags(&q)));
+        }
+        for url in feed::event_videos(&q) {
+            col = col.push(self.video_card(&q, url));
+        }
+        let open = if q.kind == Kind::LongFormTextNote { Message::OpenReader(q.id, false) } else { Message::OpenThread(q.id) };
+        mouse_area(container(col).padding([8, 12]).width(Length::Fill).style(style::card)).on_press(open).interaction(iced::mouse::Interaction::Pointer).into()
+    }
+
     fn note_card<'a>(&'a self, event: &'a Event, inner: Option<Event>) -> Element<'a, Message> {
         let mut col = Column::new().spacing(4).width(Length::Fill);
         if inner.is_some() {
@@ -5561,6 +5640,20 @@ impl App {
         if article {
             col = col.push(self.article_preview(&note));
         } else {
+            if feed::looks_like_script(&note.content) {
+                col = col.push(
+                    container(text(tr(
+                        "⚠ This note contains script code: an attack on web apps that run it. Fujin Air never runs it; do not copy it into a browser.",
+                        "⚠ Diese Notiz enthält Skript-Code: ein Angriff auf Web-Apps, die ihn ausführen. Fujin Air führt ihn nie aus; nicht in einen Browser kopieren.",
+                    )).size(12).color(style::danger()))
+                    .padding([6, 10])
+                    .style(style::card),
+                );
+            }
+            let quotes = feed::quoted_refs(&note.content);
+            if !quotes.is_empty() {
+                note.content = feed::without_quotes(&note.content);
+            }
             if feed::is_video_kind(note.kind)
                 && let Some(title) = feed::article_title(&note)
             {
@@ -5583,6 +5676,9 @@ impl App {
             }
             for url in feed::event_videos(&note) {
                 col = col.push(self.video_card(&note, url));
+            }
+            for (q, _) in quotes {
+                col = col.push(self.quote_card(q));
             }
         }
 
@@ -6799,4 +6895,23 @@ fn settings_heading<'a>(label: &'a str) -> Element<'a, Message> {
 
 fn settings_hint<'a>(label: &'a str) -> Element<'a, Message> {
     text(label).size(12).color(style::muted()).into()
+}
+
+/// Opens a web link in the system browser, as in the phone app; never an
+/// embedded one. Only http(s); the link is parsed and written out again, so
+/// no shell ever sees raw text from a note (Windows: no `cmd /C start`,
+/// where `&` or `|` in a link would run commands).
+pub fn open_url(raw: &str) {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else { return };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return;
+    }
+    let url = url.to_string();
+    let _ = if cfg!(windows) {
+        std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", &url]).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(&url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(&url).spawn()
+    };
 }
