@@ -8,7 +8,8 @@ set -euo pipefail
 bin=${1:?binary}
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-name=fujin-air-desktop-$version-linux-x64
+# TEST=<label>: a test package with its own name (never the released file).
+name=fujin-air-desktop-$version${TEST:+-$TEST}-linux-x64
 work=$(mktemp -d)
 mkdir -p "$work/$name" dist
 install -m 755 "$bin" "$work/$name/fujin-air-desktop"
