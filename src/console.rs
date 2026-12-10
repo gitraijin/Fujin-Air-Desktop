@@ -5,7 +5,7 @@
 //! shows it live, filtered by level and text, and takes commands (`help`).
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -125,7 +125,24 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// FUJIN_LOG_FILE=<path>: every console line is also appended there (for
+/// looking at a machine from afar, e.g. a Windows test box).
+fn log_file() -> Option<&'static Mutex<std::fs::File>> {
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os("FUJIN_LOG_FILE")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    })
+    .as_ref()
+}
+
 fn push(level: Level, target: &str, text: String) {
+    if let Some(f) = log_file()
+        && let Ok(mut f) = f.lock()
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{} {:?} {target} {text}", now_ms(), level);
+    }
     let line = Line { at: now_ms(), level, target: target.to_string(), text };
     if let Ok(mut buf) = BUF.lock() {
         buf.push_back(line);
@@ -566,9 +583,10 @@ impl App {
                 }
                 None => out(tr("Not logged in.", "Nicht angemeldet.")),
             },
-            "version" | "ver" => {
+            "version" | "ver" | "system" => {
                 out(format!("Fujin Air Desktop {} · {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
                 out(format!("{}: {}", tr("Features", "Funktionen"), [("calls", crate::calls::AVAILABLE), ("media", cfg!(feature = "media"))].iter().filter(|(_, on)| *on).map(|(n, _)| *n).collect::<Vec<_>>().join(", ")));
+                return iced::system::information().map(|i| Message::Console(ConsoleMsg::Output(system_lines(&i))));
             }
             "settings" => {
                 let mut v = serde_json::to_value(&self.settings).unwrap_or_default();
@@ -932,3 +950,19 @@ async fn save_log(text: String) -> Vec<String> {
 
 /// Wait between two looks at the buffer while the console is open.
 pub const TICK: Duration = Duration::from_millis(250);
+
+/// Graphics and system details (renderer, adapter, OS) for `version`.
+pub fn system_lines(i: &iced::system::Information) -> Vec<String> {
+    vec![
+        format!("{}: {} · {}", tr("Graphics", "Grafik"), i.graphics_backend, i.graphics_adapter),
+        format!(
+            "{}: {} {} · {} ({} {})",
+            tr("System", "System"),
+            i.system_name.clone().unwrap_or_default(),
+            i.system_version.clone().unwrap_or_default(),
+            i.cpu_brand,
+            i.cpu_cores.unwrap_or(0),
+            tr("cores", "Kerne")
+        ),
+    ]
+}

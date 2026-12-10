@@ -20,12 +20,16 @@ checksums are in the PGP-signed `SHA256SUMS`).
   saved notes (kind 10003), a reading view for articles (kind 30023).
 - **Live and music:** NIP-53 streams with live chat, music and podcasts, one
   player for the whole app with a movable video window (GStreamer).
-  Videos in a thread play muted by themselves.
+  Videos in the feed and in threads play muted by themselves while they are
+  on screen; a click plays them with sound.
 - **People:** find anyone by name (NIP-50 search relays), npub/nprofile or
   NIP-05 address (name@domain, checked addresses get a ✓): "People" tab on
   the home page and the search above your friends.
 - **Accounts:** nsec, read-only npub, or a signer app (NIP-46: QR code or
   bunker:// link); several accounts; status (NIP-38).
+- **Network:** your relay list (NIP-65: add, remove, read/write, state and
+  ping, publish), your own start relays, and Tor (SOCKS5: only .onion relays,
+  or everything incl. pictures and uploads) in Settings > Network & Tor.
 - **Tray:** closing the window keeps Fujin Air running in the tray (menu:
   open/hide, status, notifications, settings, quit), start in the tray, start
   at login; switch it in Settings > Tray & start. On Linux it is a

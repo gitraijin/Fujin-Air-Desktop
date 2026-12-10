@@ -70,12 +70,15 @@ impl Fit {
 pub fn http() -> &'static reqwest::Client {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     HTTP.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent("Fujin-Air-Desktop")
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(25))
-            .build()
-            .expect("HTTP client")
+        let mut b = reqwest::Client::builder().user_agent("Fujin-Air-Desktop").connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(25));
+        // Tor for everything: pictures, uploads, NIP-05, updates (socks5h =
+        // names are resolved by Tor too, also .onion).
+        if let Some((addr, true)) = crate::net::tor_in_use()
+            && let Ok(p) = reqwest::Proxy::all(format!("socks5h://{addr}"))
+        {
+            b = b.proxy(p).connect_timeout(Duration::from_secs(20)).timeout(Duration::from_secs(60));
+        }
+        b.build().expect("HTTP client")
     })
 }
 

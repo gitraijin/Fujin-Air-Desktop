@@ -26,7 +26,7 @@ directories = "6"
 log = { version = "0.4", features = ["std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
-iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced", "qr_code", "markdown", "canvas"] }
+iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced", "qr_code", "markdown", "canvas", "sysinfo"] }
 tiny-skia = "0.11"
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -34,7 +34,7 @@ nostr = { version = "0.45", features = ["nip04", "nip44", "nip59"] }
 nostr-connect = "0.45"
 nostr-sdk = "0.45"
 notify-rust = "4.19.0"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "socks"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

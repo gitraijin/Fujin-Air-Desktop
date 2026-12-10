@@ -117,8 +117,88 @@ const BOOTSTRAP: [&str; 4] =
 pub fn bootstrap() -> Vec<String> {
     match std::env::var("FUJIN_BOOTSTRAP") {
         Ok(list) if !list.trim().is_empty() => list.split(',').filter_map(|r| groups::normalize_relay(r.trim())).collect(),
-        _ => BOOTSTRAP.iter().map(|s| s.to_string()).collect(),
+        _ => {
+            let own = START_RELAYS.read().map(|l| l.clone()).unwrap_or_default();
+            if own.is_empty() { default_start_relays() } else { own }
+        }
     }
+}
+
+/// The built-in start relays.
+pub fn default_start_relays() -> Vec<String> {
+    BOOTSTRAP.iter().map(|s| s.to_string()).collect()
+}
+
+/// Start relays chosen in Settings > Network (empty = the built-in ones).
+static START_RELAYS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+pub fn set_start_relays(list: &[String]) {
+    if let Ok(mut l) = START_RELAYS.write() {
+        *l = list.to_vec();
+    }
+}
+
+/// Tor for relay connections: the SOCKS address and whether all relays use
+/// it (else only .onion ones). Set once before the first connection; a
+/// change needs a restart.
+static TOR: OnceLock<Option<(std::net::SocketAddr, bool)>> = OnceLock::new();
+
+pub fn set_tor(tor: Option<(std::net::SocketAddr, bool)>) {
+    let _ = TOR.set(tor);
+}
+
+/// The Tor setting in use for this run.
+pub fn tor_in_use() -> Option<(std::net::SocketAddr, bool)> {
+    TOR.get().copied().flatten()
+}
+
+fn builder() -> ClientBuilder {
+    let b = Client::builder();
+    match tor_in_use() {
+        Some((addr, true)) => b.proxy(Proxy::all(addr)),
+        Some((addr, false)) => b.proxy(Proxy::onion(addr)),
+        None => b,
+    }
+}
+
+/// Whether something answers at the Tor SOCKS address.
+pub async fn tor_reachable(addr: std::net::SocketAddr) -> bool {
+    tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await.is_ok_and(|r| r.is_ok())
+}
+
+/// Connection state and ping of the general relays (Settings > Network).
+pub async fn relay_states() -> Vec<(String, String, Option<u128>)> {
+    let relays = net().general.relays().await;
+    relays.into_iter().map(|(url, r)| (url.to_string().trim_end_matches('/').to_string(), r.status().to_string(), r.stats().latency().map(|d| d.as_millis()))).collect()
+}
+
+/// Publishes my relay list (kind 10002, NIP-65): (url, read, write).
+pub async fn publish_relay_list(list: Vec<(String, bool, bool)>) -> Result<Event, String> {
+    let general = &net().general;
+    let mut targets: Vec<String> = list.iter().filter(|(_, _, w)| *w).map(|(u, _, _)| u.clone()).collect();
+    targets.extend(bootstrap());
+    ensure(general, &targets).await;
+    let tags: Vec<Tag> = list
+        .iter()
+        .filter_map(|(url, read, write)| {
+            let marker = match (read, write) {
+                (true, true) => None,
+                (true, false) => Some("read"),
+                (false, true) => Some("write"),
+                (false, false) => return None,
+            };
+            let mut t = vec!["r".to_string(), url.clone()];
+            t.extend(marker.map(str::to_string));
+            Tag::parse(t).ok()
+        })
+        .collect();
+    let event = sign(EventBuilder::new(Kind::RelayList, "").tags(tags)).await?;
+    let to: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let out = general.send_event(&event).to(to).await.map_err(|e| e.to_string())?;
+    if out.success.is_empty() {
+        return Err(out.failed.into_values().next().unwrap_or_else(|| "no relay accepted it".into()));
+    }
+    Ok(event)
 }
 
 struct Net {
@@ -147,9 +227,9 @@ static NET: OnceLock<Net> = OnceLock::new();
 fn net() -> &'static Net {
     NET.get_or_init(|| {
         let keys = Arc::new(RwLock::new(None));
-        let groups = Client::builder().authenticator(SharedAuth(keys.clone())).build();
-        let dm = Client::builder().authenticator(SharedAuth(keys.clone())).build();
-        Net { general: Client::new(), groups, dm, keys }
+        let groups = builder().authenticator(SharedAuth(keys.clone())).build();
+        let dm = builder().authenticator(SharedAuth(keys.clone())).build();
+        Net { general: builder().build(), groups, dm, keys }
     })
 }
 

@@ -192,6 +192,18 @@ pub struct Settings {
     /// Closing the window quits even when the tray icon is there.
     #[serde(default)]
     pub close_quits: bool,
+    /// Tor: off, only .onion relays, or everything (relays and HTTP).
+    #[serde(default)]
+    pub tor: TorMode,
+    /// SOCKS5 address of Tor (127.0.0.1:9050; Tor Browser: 127.0.0.1:9150).
+    #[serde(default)]
+    pub tor_proxy: Option<String>,
+    /// Start relays (profiles, lists, feeds) instead of the built-in ones.
+    #[serde(default)]
+    pub start_relays: Vec<String>,
+    /// Videos in the feed do not play by themselves.
+    #[serde(default)]
+    pub feed_videos_still: bool,
     /// Start without a window, only in the tray.
     #[serde(default)]
     pub start_hidden: bool,
@@ -230,6 +242,30 @@ pub struct ReaderSettings {
 impl Default for ReaderSettings {
     fn default() -> Self {
         Self { mode: "app".into(), size: 1.0, serif: false, wide: false }
+    }
+}
+
+/// How Fujin Air uses Tor (a SOCKS5 proxy, e.g. the Tor service or Tor Browser).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TorMode {
+    #[default]
+    Off,
+    /// Only .onion relays go through Tor.
+    Onion,
+    /// All relays, pictures, uploads and other web requests go through Tor.
+    All,
+}
+
+pub const TOR_DEFAULT: &str = "127.0.0.1:9050";
+
+impl Settings {
+    /// The Tor SOCKS address to use, if Tor is on and the address parses.
+    pub fn tor_addr(&self) -> Option<std::net::SocketAddr> {
+        if self.tor == TorMode::Off {
+            return None;
+        }
+        self.tor_proxy.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(TOR_DEFAULT).trim().parse().ok()
     }
 }
 

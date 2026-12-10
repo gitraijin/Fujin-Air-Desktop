@@ -20,6 +20,7 @@ mod groups;
 mod i18n;
 mod icons;
 mod people;
+mod network_ui;
 mod tray;
 mod kinetic;
 mod marquee;
@@ -84,10 +85,11 @@ pub fn main() -> iced::Result {
 
 /// The main window. Its app id matches fujin-air.desktop, so GNOME shows the
 /// right icon and name in the dock.
-fn window_settings() -> iced::window::Settings {
+fn window_settings(zoom: f32) -> iced::window::Settings {
+    // Sizes count in zoomed units: keep the window the same on screen.
     iced::window::Settings {
-        size: iced::Size::new(1280.0, 800.0),
-        min_size: Some(iced::Size::new(900.0, 560.0)),
+        size: iced::Size::new(1280.0 / zoom, 800.0 / zoom),
+        min_size: Some(iced::Size::new(900.0 / zoom, 560.0 / zoom)),
         icon: iced::window::icon::from_file_data(ICON_PNG, None).ok(),
         exit_on_close_request: false,
         #[cfg(target_os = "linux")]
@@ -160,6 +162,7 @@ struct App {
 
     profiles: HashMap<PublicKey, Metadata>,
     people: people::PeopleState,
+    network: network_ui::NetState,
     /// The main window, while it is open.
     window: Option<iced::window::Id>,
     /// A tray icon is showing (a tray host answered).
@@ -215,6 +218,8 @@ struct App {
     thread_ids: Vec<EventId>,
     /// Newest pictures of the muted videos playing in the thread / reader.
     inline_frames: HashMap<String, (u64, image::Handle)>,
+    /// Feed videos on screen now, in the order they came into view.
+    feed_videos: Vec<String>,
     thread_composer: draft::Draft,
     thread_sending: bool,
     reposted: HashSet<EventId>,
@@ -469,6 +474,8 @@ enum SettingsTab {
     Keys,
     /// Tray icon, closing to the tray, starting with the computer.
     Desktop,
+    /// My relays, start relays, Tor.
+    Network,
 }
 
 /// Fields of the profile editor (the long "about" text lives in `App::about_editor`).
@@ -744,6 +751,7 @@ enum Message {
     WindowFocus(bool),
     Ui(ui::UiMsg),
     People(people::PeopleMsg),
+    Network(network_ui::NetMsg),
     Tray(tray::TrayEvent),
     WindowOpened(iced::window::Id),
     CloseRequested(iced::window::Id),
@@ -758,6 +766,9 @@ enum Message {
     Console(console::ConsoleMsg),
     /// Time to fetch new pictures of the muted inline videos.
     InlineTick,
+    /// A video card scrolled into view (true) or out of it.
+    VideoSeen(String, bool),
+    SetFeedVideos(bool),
     Snip(snip::SnipMsg),
     NotifWatched(Option<SubscriptionId>),
     /// A key pressed (true) or released somewhere: shortcuts, push to talk.
@@ -772,6 +783,9 @@ enum Message {
 impl App {
     fn boot() -> (Self, Task<Message>) {
         let settings = store::load_settings();
+        // Before the first relay connection: Tor and the start relays.
+        net::set_tor(settings.tor_addr().map(|a| (a, settings.tor == store::TorMode::All)));
+        net::set_start_relays(&settings.start_relays);
         i18n::set(settings.language.as_deref());
         draft::set_enter_sends(!settings.enter_newline);
         anim::set_enabled(!settings.animations_off);
@@ -839,7 +853,7 @@ impl App {
         if let Some(id) = self.window {
             return Task::batch([iced::window::minimize(id, false), iced::window::gain_focus(id)]);
         }
-        let (id, open) = iced::window::open(window_settings());
+        let (id, open) = iced::window::open(window_settings(self.zoom()));
         self.window = Some(id);
         self.window_focused = true;
         open.map(Message::WindowOpened)
@@ -1090,6 +1104,9 @@ impl App {
         }));
         // Muted videos in the thread: new pictures ~15 times a second; one
         // more tick after they left the screen stops them.
+        if let Some(sub) = self.network_subscription() {
+            subs.push(sub);
+        }
         if !self.inline_wanted().is_empty() || inline_video::count() > 0 {
             subs.push(iced::time::every(Duration::from_millis(66)).map(|_| Message::InlineTick));
         }
@@ -2577,9 +2594,20 @@ impl App {
             }
             Message::Ui(m) => return self.update_ui(m),
             Message::People(m) => return self.update_people(m),
+            Message::Network(m) => return self.update_network(m),
             Message::Call(m) => return self.update_call(m),
             Message::Media(m) => return self.update_media(m),
             Message::Console(m) => return self.update_console(m),
+            Message::SetFeedVideos(on) => {
+                self.settings.feed_videos_still = !on;
+                store::save_settings(&self.settings);
+            }
+            Message::VideoSeen(url, on) => {
+                self.feed_videos.retain(|u| *u != url);
+                if on {
+                    self.feed_videos.push(url);
+                }
+            }
             Message::InlineTick => {
                 let wanted = self.inline_wanted();
                 inline_video::sync(&wanted);
@@ -3412,7 +3440,13 @@ impl App {
                 store::save_settings(&self.settings);
             }
             Message::OpenSettings => self.overlay = Some(Overlay::Settings(SettingsTab::Profile)),
-            Message::SettingsTab(tab) => self.overlay = Some(Overlay::Settings(tab)),
+            Message::SettingsTab(tab) => {
+                self.overlay = Some(Overlay::Settings(tab));
+                if tab == SettingsTab::Network {
+                    let check = if self.settings.tor != store::TorMode::Off { self.update_network(network_ui::NetMsg::TorCheck) } else { Task::none() };
+                    return Task::batch([check, self.update_network(network_ui::NetMsg::Refresh)]);
+                }
+            }
             Message::SetLanguage(code) => {
                 i18n::set(code);
                 self.settings.language = code.map(str::to_string);
@@ -3497,7 +3531,14 @@ impl App {
             Message::Tray(e) => return self.on_tray(e),
             Message::WindowOpened(id) => {
                 self.window = Some(id);
-                return iced::window::gain_focus(id);
+                // Which renderer and graphics card: into the console log.
+                let info = iced::system::information().map(|i| {
+                    for l in console::system_lines(&i) {
+                        console::info("start", l);
+                    }
+                    Message::Console(console::ConsoleMsg::Output(Vec::new()))
+                });
+                return Task::batch([iced::window::gain_focus(id), info]);
             }
             Message::CloseRequested(id) => {
                 if self.tray_ready && !self.settings.close_quits && !self.settings.tray_off {
@@ -5640,11 +5681,34 @@ impl App {
                 }
             }
         }
+        // Videos in the feed that are on screen, like on the phone (also while
+        // the big player or the video window plays something else).
+        if self.section == Section::Feed && !self.settings.feed_videos_still {
+            for u in &self.feed_videos {
+                if Some(u.as_str()) != playing && !urls.contains(u) {
+                    urls.push(u.clone());
+                }
+            }
+        }
         urls.truncate(inline_video::MAX);
         urls
     }
 
     fn video_card<'a>(&'a self, note: &Event, url: String) -> Element<'a, Message> {
+        let card = self.video_card_inner(note, url.clone());
+        if !player::AVAILABLE {
+            return card;
+        }
+        // Tells when the card comes into view and leaves it (feed autoplay).
+        iced::widget::sensor(card).on_show({
+            let url = url.clone();
+            move |_| Message::VideoSeen(url.clone(), true)
+        })
+        .on_hide(Message::VideoSeen(url, false))
+        .into()
+    }
+
+    fn video_card_inner<'a>(&'a self, note: &Event, url: String) -> Element<'a, Message> {
         // Playing muted already (thread, reader): the moving picture itself.
         if let Some((_, frame)) = self.inline_frames.get(&url) {
             let badge = container(text("🔇").size(13)).padding([3, 7]).style(|_: &Theme| style::chip_solid(iced::Color { a: 0.55, ..iced::Color::BLACK }));
@@ -6006,6 +6070,7 @@ impl App {
             (SettingsTab::Pictures, "🖼", tr("Media", "Medien")),
             (SettingsTab::Notifications, "🔔", tr("Notifications", "Benachrichtigungen")),
             (SettingsTab::Desktop, "🖥", tr("Tray & start", "Tray & Start")),
+            (SettingsTab::Network, "🛰", tr("Network & Tor", "Netzwerk & Tor")),
             (SettingsTab::Voice, "🎙", tr("Voice & audio", "Sprache & Audio")),
             (SettingsTab::Muted, "🔇", tr("Muted", "Stummgeschaltet")),
             (SettingsTab::Filter, "🛡", tr("Spam filter", "Spam-Filter")),
@@ -6032,6 +6097,7 @@ impl App {
             SettingsTab::Language => self.settings_language(),
             SettingsTab::Notifications => self.settings_notifications(),
             SettingsTab::Desktop => self.settings_desktop(),
+            SettingsTab::Network => self.settings_network(),
             SettingsTab::Filter => self.settings_filter(),
             SettingsTab::Pictures => self.settings_pictures(),
             SettingsTab::Account => self.settings_account(),
@@ -6440,6 +6506,11 @@ impl App {
             iced::widget::checkbox(!self.settings.gifs_still)
                 .label(tr("Play GIFs automatically (off: only under the pointer, saves power)", "GIFs automatisch abspielen (aus: nur unter der Maus, spart Strom)"))
                 .on_toggle(Message::SetGifsMove)
+                .size(16)
+                .text_size(13),
+            iced::widget::checkbox(player::AVAILABLE && !self.settings.feed_videos_still)
+                .label(tr("Play videos in the feed muted while they are on screen (a click plays them with sound)", "Videos im Feed stumm abspielen, solange sie zu sehen sind (Klick: mit Ton)"))
+                .on_toggle_maybe(player::AVAILABLE.then_some(Message::SetFeedVideos))
                 .size(16)
                 .text_size(13),
             space().height(6),
