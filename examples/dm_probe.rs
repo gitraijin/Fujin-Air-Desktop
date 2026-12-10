@@ -95,6 +95,20 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             let out = client.send_event(&event).await?;
             println!("published {}: ok={} failed={:?}", event.id, out.success.len(), out.failed);
         }
+        "repost" => {
+            // repost <nsec> <relay> <event id hex>: kind 6 carrying the event as JSON
+            let relay = &args[2];
+            client.add_relay(relay.as_str()).await?;
+            client.connect().and_wait(Duration::from_secs(3)).await;
+            let id = EventId::from_hex(&args[3])?;
+            let found = client.fetch_events(Filter::new().id(id)).timeout(Duration::from_secs(5)).await?;
+            let target = found.into_iter().next().ok_or("event not found")?;
+            let event = EventBuilder::new(Kind::Repost, target.as_json())
+                .tags([Tag::event(target.id), Tag::public_key(target.pubkey), Tag::custom("k", [target.kind.as_u16().to_string()])])
+                .finalize(&keys)?;
+            let out = client.send_event(&event).await?;
+            println!("reposted {}: ok={}", event.id, out.success.len());
+        }
         "dump" => {
             // dump <nsec> <relay> <kind,kind,…>: prints matching events as JSON
             let relay = &args[2];

@@ -250,6 +250,11 @@ impl App {
                     Err(e) => self.toast = Some((format!("⚠ {e}"), Instant::now())),
                 }
             }
+            MediaMsg::Play(track) if crate::feed::is_video_page(&track.url) => {
+                // YouTube, Twitch …: a web page, not a stream: the browser.
+                self.toast = Some((tr("Opens in the browser (YouTube/Twitch pages cannot play in the app).", "Öffnet im Browser (YouTube-/Twitch-Seiten laufen nicht in der App).").to_string(), Instant::now()));
+                return self.update(Message::OpenLink(track.url));
+            }
             MediaMsg::Play(track) => {
                 if self.media.now.as_ref().is_some_and(|t| t.url == track.url) {
                     if !self.media.state.playing {

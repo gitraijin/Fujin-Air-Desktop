@@ -72,7 +72,52 @@ pub fn reposted(event: &Event) -> Option<Event> {
         return None;
     }
     let inner = Event::from_json(&event.content).ok()?;
-    (inner.verify().is_ok() && inner.kind == Kind::TextNote).then_some(inner)
+    (inner.verify().is_ok() && SHOWN_KINDS.contains(&inner.kind.as_u16())).then_some(inner)
+}
+
+/// Kinds a feed card can show: notes, pictures (NIP-68), videos (NIP-71),
+/// articles. Reposts of them carry the event as JSON.
+pub const SHOWN_KINDS: [u16; 7] = [1, 20, 21, 22, 34235, 34236, 30023];
+
+/// NIP-71 video events (normal, short, and the older addressable ones).
+pub fn is_video_kind(kind: Kind) -> bool {
+    matches!(kind.as_u16(), 21 | 22 | 34235 | 34236)
+}
+
+/// A web page that plays a video (YouTube, Twitch …), not a media file: the
+/// app's player cannot open it (the page needs JavaScript), the browser can.
+pub fn is_video_page(url: &str) -> bool {
+    let host = url.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    let host = host.strip_prefix("www.").or_else(|| host.strip_prefix("m.")).unwrap_or(&host).to_string();
+    ["youtube.com", "youtu.be", "twitch.tv", "kick.com", "rumble.com", "vimeo.com", "odysee.com", "music.youtube.com"].iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
+/// "YouTube", "Twitch" …: the site of a video page, for its card.
+pub fn video_site(url: &str) -> Option<&'static str> {
+    let u = url.to_ascii_lowercase();
+    [("youtu", "YouTube"), ("twitch.tv", "Twitch"), ("kick.com", "Kick"), ("rumble.com", "Rumble"), ("vimeo.com", "Vimeo"), ("odysee.com", "Odysee")]
+        .iter()
+        .find(|(k, _)| u.contains(k))
+        .map(|(_, v)| *v)
+        .filter(|_| is_video_page(url))
+}
+
+/// Videos of an event: links in the text and NIP-92/NIP-71 imeta entries
+/// with a video type or file ending.
+pub fn event_videos(event: &Event) -> Vec<String> {
+    let mut out = video_links(&event.content);
+    for t in event.tags.iter().map(|t| t.as_slice()).filter(|t| t.first().is_some_and(|n| n == "imeta")) {
+        let url = t.iter().find_map(|v| v.strip_prefix("url ")).map(|u| u.trim().to_string());
+        let is_video = t.iter().any(|v| v.starts_with("m video/") || v.starts_with("m application/x-mpegurl"));
+        let local = |u: &String| cfg!(debug_assertions) && u.starts_with("http://127.0.0.1");
+        if let Some(url) = url.filter(|u| u.starts_with("https://") || local(u))
+            && (is_video || !video_links(&url).is_empty())
+            && !out.contains(&url)
+        {
+            out.push(url);
+        }
+    }
+    out
 }
 
 pub fn repost_builder(target: &Event, relay_hint: &str) -> EventBuilder {
@@ -156,7 +201,11 @@ pub fn video_links(text: &str) -> Vec<String> {
         let video = [".mp4", ".webm", ".mov", ".m4v", ".m3u8"].iter().any(|e| path.ends_with(e))
             || path.starts_with("https://www.youtube.com/watch")
             || path.starts_with("https://youtube.com/watch")
-            || path.starts_with("https://youtu.be/");
+            || path.starts_with("https://youtu.be/")
+            || path.starts_with("https://www.youtube.com/live/")
+            || path.starts_with("https://youtube.com/live/")
+            || path.starts_with("https://www.twitch.tv/")
+            || path.starts_with("https://twitch.tv/");
         if video && !out.iter().any(|u| u == bare) {
             out.push(bare.to_string());
         }
@@ -180,12 +229,12 @@ pub fn video_preview(event: &Event, url: &str) -> Option<String> {
 pub fn circle_filters(authors: &[PublicKey], limit: usize) -> Vec<Filter> {
     authors
         .chunks(300)
-        .map(|chunk| Filter::new().kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote]).authors(chunk.to_vec()).limit(limit))
+        .map(|chunk| Filter::new().kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote, Kind::Custom(21), Kind::Custom(22)]).authors(chunk.to_vec()).limit(limit))
         .collect()
 }
 
 pub fn all_filters(limit: usize) -> Vec<Filter> {
-    vec![Filter::new().kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote]).limit(limit)]
+    vec![Filter::new().kinds([Kind::TextNote, Kind::Repost, Kind::LongFormTextNote, Kind::Custom(21), Kind::Custom(22)]).limit(limit)]
 }
 
 /// Bot junk: a long unbroken string that is not a link (base64 dumps,

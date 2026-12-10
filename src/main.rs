@@ -1561,7 +1561,7 @@ impl App {
         if let Some(url) = feed::article_image(&shown_note) {
             self.want_image(Fit::Inline, &url);
         }
-        for video in feed::video_links(&shown_note.content) {
+        for video in feed::event_videos(&shown_note) {
             if let Some(url) = feed::video_preview(&shown_note, &video) {
                 self.want_image(Fit::Inline, &url);
             }
@@ -3367,7 +3367,7 @@ impl App {
                 return self.pick_attachment();
             }
             Message::OpenVideo(url) => {
-                if !player::AVAILABLE {
+                if !player::AVAILABLE || feed::is_video_page(&url) {
                     return self.update(Message::OpenLink(url));
                 }
                 let title = url.rsplit('/').next().unwrap_or("Video").to_string();
@@ -4285,7 +4285,7 @@ impl App {
                 };
                 col = col.push(mouse_area(shown).on_press(Message::ViewPicture(url.clone())).on_right_press(Message::SavePicture(url)).interaction(iced::mouse::Interaction::Pointer));
             }
-            for url in feed::video_links(&note.content) {
+            for url in feed::event_videos(note) {
                 col = col.push(self.video_card(note, url));
             }
         }
@@ -5534,7 +5534,14 @@ impl App {
                     .on_right_press(Message::Context(Menu::User(event.pubkey))),
             );
         }
-        let note = inner.unwrap_or_else(|| event.clone());
+        let unknown_repost = inner.is_none() && event.kind == Kind::Repost;
+        let mut note = inner.unwrap_or_else(|| event.clone());
+        // A repost the card cannot show (other kind, broken signature): never
+        // the raw JSON, a short line instead.
+        if unknown_repost {
+            let what = Event::from_json(&event.content).ok().map(|e| format!("kind {}", e.kind.as_u16())).unwrap_or_else(|| tr("a note", "eine Notiz").to_string());
+            note.content = format!("🔁 {} ({what})", tr("Shared something this app cannot show", "Hat etwas geteilt, das diese App nicht zeigen kann"));
+        }
         let author = note.pubkey;
         let article = note.kind == Kind::LongFormTextNote;
         let head = row![
@@ -5554,6 +5561,11 @@ impl App {
         if article {
             col = col.push(self.article_preview(&note));
         } else {
+            if feed::is_video_kind(note.kind)
+                && let Some(title) = feed::article_title(&note)
+            {
+                col = col.push(text(title).font(style::MANROPE_BOLD).size(15));
+            }
             let emoji = media::emoji_tags(&note);
             // Long notes are cut; the reader shows them whole.
             let full = note.content.chars().count();
@@ -5569,7 +5581,7 @@ impl App {
             if let Some(t) = self.translation_block(id) {
                 col = col.push(t);
             }
-            for url in feed::video_links(&note.content) {
+            for url in feed::event_videos(&note) {
                 col = col.push(self.video_card(&note, url));
             }
         }
@@ -5675,8 +5687,8 @@ impl App {
         let playing = self.media.now.as_ref().map(|t| t.url.as_str());
         let mut urls: Vec<String> = Vec::new();
         for n in notes {
-            for u in feed::video_links(&n.content) {
-                if Some(u.as_str()) != playing && !urls.contains(&u) {
+            for u in feed::event_videos(n) {
+                if Some(u.as_str()) != playing && !urls.contains(&u) && !feed::is_video_page(&u) {
                     urls.push(u);
                 }
             }
@@ -5685,7 +5697,7 @@ impl App {
         // the big player or the video window plays something else).
         if self.section == Section::Feed && !self.settings.feed_videos_still {
             for u in &self.feed_videos {
-                if Some(u.as_str()) != playing && !urls.contains(u) {
+                if Some(u.as_str()) != playing && !urls.contains(u) && !feed::is_video_page(u) {
                     urls.push(u.clone());
                 }
             }
@@ -5732,7 +5744,13 @@ impl App {
             ]
             .into(),
             None => container(
-                row![text("▶").size(28).color(style::lilac()), column![text(tr("Video", "Video")).font(style::MANROPE_BOLD).size(14), clip1(text(name).size(12).color(style::muted()).wrapping(text::Wrapping::None))]]
+                row![
+                    text("▶").size(28).color(style::lilac()),
+                    column![
+                        text(feed::video_site(&url).map(|s| format!("{s} · {}", tr("opens in the browser", "öffnet im Browser"))).unwrap_or_else(|| tr("Video", "Video").to_string())).font(style::MANROPE_BOLD).size(14),
+                        clip1(text(if feed::is_video_page(&url) { url.split("://").nth(1).unwrap_or(&url).to_string() } else { name }).size(12).color(style::muted()).wrapping(text::Wrapping::None))
+                    ]
+                ]
                     .spacing(12)
                     .align_y(Alignment::Center),
             )
