@@ -15,6 +15,7 @@ pub enum Icon {
     Close,
     Expand,
     Minimize,
+    Shrink,
     Chat,
     Grip,
 }
@@ -33,6 +34,8 @@ fn path(icon: Icon) -> &'static str {
         Icon::Close => "M18.3 5.71 12 12.01l-6.3-6.3-1.42 1.42 6.3 6.3-6.3 6.29 1.42 1.42 6.3-6.3 6.29 6.3 1.42-1.42-6.3-6.29 6.3-6.3z",
         Icon::Expand => "M14 3h7v7h-2V6.41l-5.29 5.3-1.42-1.42L17.59 5H14V3zM5 14h2v3.59l5.29-5.3 1.42 1.42L8.41 19H12v2H3v-9h2v2z",
         Icon::Minimize => "M5 17h14v2.5H5z",
+        // The Expand icon turned inwards: leaving the fullscreen.
+        Icon::Shrink => "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z",
         Icon::Chat => "M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2z",
         Icon::Grip => "M9 4a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm6 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 10a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm6 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM9 16a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm6 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4z",
     }

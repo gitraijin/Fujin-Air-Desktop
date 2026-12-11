@@ -2694,6 +2694,8 @@ impl App {
             Message::Escape => {
                 if self.menu.is_some() {
                     self.menu = None;
+                } else if self.media.fullscreen {
+                    return self.update(Message::Media(media_ui::MediaMsg::ToggleFullscreen));
                 } else if matches!(self.overlay, Some(Overlay::IncomingCall)) {
                     // Esc does not decline a call by accident; the card stays.
                 } else if self.snip.as_ref().is_some_and(|s| s.typing()) {
@@ -2818,6 +2820,8 @@ impl App {
                     Code::KeyM if mods.command() && mods.shift() && self.in_call() => Some(Message::Call(call_ui::CallMsg::ToggleMute)),
                     Code::KeyD if mods.command() && mods.shift() && self.in_call() => Some(Message::Call(call_ui::CallMsg::ToggleDeafen)),
                     Code::KeyS if mods.command() && mods.shift() && self.snip.is_none() => Some(Message::Snip(snip::SnipMsg::Start)),
+                    // F11: the playing video goes fullscreen (and back).
+                    Code::F11 => Some(Message::Media(media_ui::MediaMsg::ToggleFullscreen)),
                     // F12: the console (geek mode) opens and closes.
                     Code::F12 if self.session.is_some() => Some(if self.section == Section::Console { Message::Media(media_ui::MediaMsg::Back) } else { Message::Console(console::ConsoleMsg::Show) }),
                     Code::ArrowUp if self.section == Section::Console && !mods.alt() => Some(Message::Console(console::ConsoleMsg::History(-1))),
@@ -3739,6 +3743,8 @@ impl App {
                 if self.window == Some(id) {
                     self.window = None;
                     self.window_focused = false;
+                    // The window came back un-fullscreened (or gone to the tray).
+                    self.media.fullscreen = false;
                 }
             }
             Message::SetTray(what, on) => return self.set_tray(what, on),
@@ -4143,6 +4149,10 @@ impl App {
     fn view_page(&self) -> Element<'_, Message> {
         if self.session.is_none() {
             return self.view_login();
+        }
+        // The video fills the whole window: no columns, no rail.
+        if self.media.fullscreen && self.media.now.is_some() {
+            return self.view_fullscreen_video();
         }
         let base = match self.section {
             Section::Home => row![self.view_rail(), self.view_home_side(), self.view_home()],

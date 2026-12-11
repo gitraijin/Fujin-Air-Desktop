@@ -86,6 +86,9 @@ pub enum MediaMsg {
     ToggleChat,
     /// Shows the floating video window again after it was minimised.
     ShowFloat,
+    /// Toggles the video fullscreen: the whole window becomes the picture
+    /// (native fullscreen, F11, double click on the video).
+    ToggleFullscreen,
     /// Dragging the bar between video and live chat (wider/narrower chat).
     ChatResizeStart,
     ReaderScrolled(f32),
@@ -120,6 +123,8 @@ pub struct MediaUi {
     pub frame_pending: bool,
     pub volume: Option<f32>,
     pub float_hidden: bool,
+    /// The video fills the whole window (native fullscreen on its monitor).
+    pub fullscreen: bool,
     pub profile: Option<PublicKey>,
     pub profile_notes: Vec<EventId>,
     pub profile_sub: Option<SubscriptionId>,
@@ -286,6 +291,9 @@ impl App {
                 }
                 match player::play(&track.url) {
                     Ok(()) => {
+                        // The old picture is gone until the new track's first
+                        // frame: out of the fullscreen, window restored.
+                        let leave = self.leave_fullscreen();
                         player::set_volume(self.media.volume.unwrap_or(1.0) as f64);
                         if let Some(a) = &track.artwork {
                             self.want_image(Fit::Square, a);
@@ -297,6 +305,7 @@ impl App {
                         self.media.float_hidden = false;
                         self.media.error_shown = None;
                         self.media.now = Some(track);
+                        return leave;
                     }
                     Err(e) => {
                         // No player in this build: the system player.
@@ -315,6 +324,7 @@ impl App {
                 self.media.frame = None;
                 self.media.frame_alloc = None;
                 self.media.state = player::State::default();
+                return self.leave_fullscreen();
             }
             MediaMsg::SeekBy(s) => player::seek_by(s),
             MediaMsg::Volume(v) => {
@@ -556,6 +566,18 @@ impl App {
             MediaMsg::ChatResizeStart => self.media.chat_resizing = true,
             MediaMsg::ThreadResizeStart => self.media.thread_resizing = true,
             MediaMsg::ShowFloat => self.media.float_hidden = false,
+            MediaMsg::ToggleFullscreen => {
+                // Only pictures go fullscreen (audio has none). The stream
+                // page counts: its first frame is on the way.
+                if self.media.frame.is_none() && !self.on_stream_page() {
+                    return Task::none();
+                }
+                self.media.fullscreen = !self.media.fullscreen;
+                if let Some(w) = self.window {
+                    let mode = if self.media.fullscreen { iced::window::Mode::Fullscreen } else { iced::window::Mode::Windowed };
+                    return iced::window::set_mode(w, mode);
+                }
+            }
             MediaMsg::ToggleChat => self.media.chat_hidden = !self.media.chat_hidden,
             MediaMsg::Reader(edit) => {
                 let r = &mut self.settings.reader;
@@ -605,22 +627,36 @@ impl App {
             MediaMsg::External(url) => {
                 player::stop();
                 self.media.now = None;
+                let leave = self.leave_fullscreen();
                 // Only web addresses: anything else could be read as an option.
                 if !(url.starts_with("https://") || url.starts_with("http://")) {
-                    return Task::none();
+                    return leave;
                 }
                 for app in ["mpv", "vlc", "celluloid", "totem"] {
                     if std::process::Command::new(app).arg(&url).spawn().is_ok() {
-                        return Task::none();
+                        return leave;
                     }
                 }
-                return self.update(Message::OpenLink(url));
+                return Task::batch([leave, self.update(Message::OpenLink(url))]);
             }
             MediaMsg::RefreshPresence => {
                 if self.settings.presence.as_deref().is_some_and(|p| p != "offline") {
                     return self.publish_status();
                 }
             }
+        }
+        Task::none()
+    }
+
+    /// Leaves the video fullscreen (if in it) and gives the window back.
+    /// Call it whenever the track behind the picture goes away.
+    fn leave_fullscreen(&mut self) -> Task<Message> {
+        if !self.media.fullscreen {
+            return Task::none();
+        }
+        self.media.fullscreen = false;
+        if let Some(w) = self.window {
+            return iced::window::set_mode(w, iced::window::Mode::Windowed);
         }
         Task::none()
     }
@@ -883,7 +919,9 @@ impl App {
         let head = page_header("🔴", &l.title, back);
         let playing_this = self.on_stream_page();
         let video: Element<'a, Message> = match (&self.media.frame, playing_this) {
-            (Some(h), true) => image(h.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Contain).into(),
+            (Some(h), true) => mouse_area(image(h.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Contain))
+                .on_double_click(Message::Media(MediaMsg::ToggleFullscreen))
+                .into(),
             _ => {
                 let msg = if l.stream.is_none() && l.recording.is_none() {
                     tr("This stream has no video link.", "Dieser Stream hat keinen Video-Link.")
@@ -1187,15 +1225,13 @@ impl App {
 
     pub fn floating_video(&self) -> Option<Element<'_, Message>> {
         let t = self.media.now.as_ref()?;
-        if self.on_stream_page() || self.media.float_hidden || !self.media.state.video {
+        if self.on_stream_page() || self.media.float_hidden || self.media.fullscreen || !self.media.state.video {
             return None;
         }
         let frame = self.media.frame.as_ref()?;
         let white = iced::Color::WHITE;
-        let open = match &t.live {
-            Some(addr) => Message::Media(MediaMsg::OpenStream(addr.clone())),
-            None => Message::Media(MediaMsg::Toggle),
-        };
+        // Expand button and double click: the video goes fullscreen (F11).
+        let open = Message::Media(MediaMsg::ToggleFullscreen);
         let grip = mouse_area(
             container(
                 row![
@@ -1236,6 +1272,74 @@ impl App {
             });
         let (x, y) = self.float_xy();
         Some(iced::widget::pin(crate::anim::appear(iced::widget::opaque(win), self.anim_float, crate::anim::Kind::Pop)).x(x).y(y).into())
+    }
+
+    /// The video fullscreen (F11, double click, the ⤢ of the floating window):
+    /// the whole window is the picture, letterboxed on black, controls below.
+    pub fn view_fullscreen_video(&self) -> Element<'_, Message> {
+        let Some(t) = &self.media.now else { return space().into() };
+        let white = iced::Color::WHITE;
+        let video: Element<'_, Message> = match self.media.frame.clone() {
+            Some(f) => image(f).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Contain).into(),
+            None => {
+                let live = t.live.is_some();
+                let msg = if self.media.state.error.is_some() {
+                    if live { tr("The stream does not play.", "Der Stream spielt nicht.") } else { tr("The video does not play.", "Das Video spielt nicht.") }
+                } else if self.media.state.buffering {
+                    tr("buffering …", "puffert …")
+                } else if live {
+                    tr("Loading the stream …", "Stream lädt …")
+                } else {
+                    tr("Loading the video …", "Video lädt …")
+                };
+                let mut c = column![text(msg).size(13).color(white)].spacing(12).align_x(Alignment::Center);
+                if let Some(url) = Some(t.url.clone()).filter(|_| self.media.state.error.is_some() || !player::AVAILABLE) {
+                    c = c.push(button(text(tr("Open in the system player", "Im System-Player öffnen")).size(13)).padding([8, 14]).style(style::ghost_box).on_press(Message::Media(MediaMsg::External(url))));
+                }
+                container(c).center(Length::Fill).into()
+            }
+        };
+        // Double click on the picture leaves the fullscreen (Esc and F11 too).
+        let video = mouse_area(video).on_double_click(Message::Media(MediaMsg::ToggleFullscreen));
+        let sub = if t.live.is_some() {
+            format!("● {}", tr("live", "live"))
+        } else {
+            t.artist.clone().unwrap_or_default()
+        };
+        let exit = crate::ui::tip_below(
+            button(container(icon(Icon::Shrink, 16.0, white)).center(30)).padding(0).style(style::icon_button).on_press(Message::Media(MediaMsg::ToggleFullscreen)).into(),
+            tr("Exit fullscreen", "Vollbild beenden").to_string(),
+        );
+        let bar = container(
+            row![
+                column![
+                    clip1(text(t.title.clone()).size(13).color(white).font(style::MANROPE_BOLD).wrapping(text::Wrapping::None)),
+                    clip1(text(sub).size(11).color(iced::Color { a: 0.7, ..white }).wrapping(text::Wrapping::None)),
+                ]
+                .spacing(2)
+                .width(Length::FillPortion(3)),
+                container(self.player_controls(false)).width(Length::FillPortion(6)),
+                exit,
+            ]
+            .spacing(14)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 16])
+        .width(Length::Fill)
+        .style(|_: &Theme| container::Style {
+            background: Some(iced::color!(0x0B0B10).into()),
+            text_color: Some(iced::Color::WHITE),
+            ..Default::default()
+        });
+        container(column![video, bar])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_: &Theme| container::Style {
+                background: Some(iced::Color::BLACK.into()),
+                text_color: Some(iced::Color::WHITE),
+                ..Default::default()
+            })
+            .into()
     }
 
     /// Someone's profile as a page: banner, picture, about, buttons, their notes.

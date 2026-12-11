@@ -1909,7 +1909,8 @@ impl App {
     }
 
     pub fn view_shortcuts(&self) -> Element<'_, Message> {
-        let keys: [(&str, &str); 15] = [
+        let keys: [(&str, &str); 16] = [
+            ("F11", tr("Video fullscreen (while a video plays)", "Video-Vollbild (während ein Video läuft)")),
             ("Ctrl + Shift + S", tr("Snip a part of the window into the chat", "Ausschnitt des Fensters in den Chat")),
             ("Ctrl + K", tr("Quick switcher: groups, DMs, pages", "Schnellwechsler: Gruppen, DMs, Seiten")),
             ("Ctrl + F", tr("Search in this chat", "In diesem Chat suchen")),
