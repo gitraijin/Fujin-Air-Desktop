@@ -60,3 +60,12 @@ ksni = { version = "0.3.8", features = ["blocking"] }
 
 [target."cfg(windows)".dependencies]
 tray-icon = "0.28.0"
+# Only to see at start whether there is a real graphics card (iced brings it).
+wgpu = { version = "27", default-features = false, features = ["dx12"] }
+
+# iced's software renderer (used where no GPU adapter is found, e.g. Windows
+# VMs) with one change: it repaints the whole window instead of only the
+# damaged regions, which left stale pieces on screen. See
+# vendor/iced_tiny_skia/src/window/compositor.rs ("Fujin Air:").
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }

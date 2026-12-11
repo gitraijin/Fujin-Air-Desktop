@@ -67,8 +67,14 @@ const QUICK_EMOJI: [&str; 16] = ["👍", "😍", "😂", "🔥", "🎉", "🙏",
 pub fn main() -> iced::Result {
     #[cfg(all(windows, feature = "media"))]
     bundled_gstreamer();
+    #[cfg(windows)]
+    let software = software_renderer_if_no_gpu();
     // First: everything logged from here on shows in the console (F12).
     console::init();
+    #[cfg(windows)]
+    if let Some(adapter) = software {
+        console::info("start", format!("no graphics card, only {adapter}: drawing with tiny-skia"));
+    }
     fonts::use_bitmap_emoji();
     // A daemon, not a one-window application: the window can close while
     // Fujin Air keeps running in the tray (Wayland cannot hide windows).
@@ -7130,6 +7136,30 @@ pub fn open_url(raw: &str) {
     } else {
         std::process::Command::new("xdg-open").arg(&url).spawn()
     };
+}
+
+/// Windows without a graphics card (virtual machines: QXL, basic display)
+/// gives wgpu only Microsoft's software adapter (WARP, "Microsoft Basic Render
+/// Driver"). There wgpu draws backgrounds and borders with an old window size
+/// after a resize, snap or zoom, while the text is right; iced's own software
+/// renderer (tiny-skia) draws correctly. Choose it unless ICED_BACKEND is set.
+/// Returns the software adapter's name when it switched.
+#[cfg(windows)]
+fn software_renderer_if_no_gpu() -> Option<String> {
+    if std::env::var_os("ICED_BACKEND").is_some() {
+        return None;
+    }
+    let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends, ..Default::default() });
+    let adapters: Vec<wgpu::AdapterInfo> = instance.enumerate_adapters(backends).iter().map(|a| a.get_info()).collect();
+    let software = |a: &wgpu::AdapterInfo| a.device_type == wgpu::DeviceType::Cpu || a.name.contains("Basic Render");
+    if adapters.is_empty() || adapters.iter().any(|a| !software(a)) {
+        return None;
+    }
+    // SAFETY: Windows keeps the environment behind a lock; iced reads the
+    // variable later on this thread.
+    unsafe { std::env::set_var("ICED_BACKEND", "tiny-skia") };
+    Some(adapters[0].name.clone())
 }
 
 /// Windows: GStreamer comes in the app's folder (DLLs beside the .exe,
