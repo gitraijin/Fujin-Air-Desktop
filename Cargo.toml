@@ -31,7 +31,9 @@ iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced", "qr_
 tiny-skia = "0.11"
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-nostr = { version = "0.45", features = ["nip04", "nip44", "nip59"] }
+# The alloc feature enables faster-hex/alloc, which compiles heapless 0.8
+# (RUSTSEC-2026-0574..0582, fixed in 0.9.4) out of the build.
+nostr = { version = "0.45.10", features = ["nip04", "nip44", "nip59", "alloc"] }
 nostr-connect = "0.45"
 nostr-sdk = "0.45"
 notify-rust = "4.19.0"
