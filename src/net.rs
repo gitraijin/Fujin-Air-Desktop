@@ -802,6 +802,13 @@ pub struct RelayInfo {
     pub icon: Option<String>,
     /// The relay's own key (`self`): it signs group metadata (39000–39003).
     pub signer: Option<PublicKey>,
+    /// NIP-11: only accepts events from a user's own outbox relays.
+    pub outbox: bool,
+    /// NIP-11: needs AUTH (NIP-42) for some subscriptions.
+    pub auth: bool,
+    /// NIP-11: the biggest `limit` a relay answers (missing: not stated).
+    pub max_limit: Option<u32>,
+    pub software: Option<String>,
 }
 
 /// The relay's information document, read leniently: relays fill it in many ways.
@@ -821,7 +828,31 @@ pub async fn relay_info(relay: String) -> Result<RelayInfo, String> {
         name: field("name"),
         icon: field("icon").filter(|u| crate::media::usable(u)),
         signer: field("self").and_then(|k| PublicKey::from_hex(&k).ok()),
+        outbox: doc.get("outbox_mode").and_then(|v| v.as_bool()).unwrap_or(false),
+        auth: doc.get("auth").and_then(|v| v.as_bool()).unwrap_or(false),
+        max_limit: doc.pointer("/limitations/max_limit").and_then(|v| v.as_u64()).map(|n| n as u32),
+        software: field("software"),
     })
+}
+
+/// A NIP specification from the nips repository (for the console's `nip`).
+pub async fn fetch_nip(num: u32) -> Result<String, String> {
+    let url = format!("https://raw.githubusercontent.com/nostr-protocol/nips/master/{num:02}.md");
+    let response = crate::media::http()
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = response.status();
+    let body = response.bytes().await.map_err(|e| e.to_string())?;
+    if status.as_u16() == 404 {
+        return Err(format!("NIP-{num} not found"));
+    }
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /* ------------------------------------------------------------------ */
@@ -837,6 +868,23 @@ pub async fn publish_general(builder: EventBuilder) -> Result<Event, String> {
         return Err(out.failed.into_values().next().unwrap_or_else(|| "no relay accepted it".into()));
     }
     Ok(event)
+}
+
+/// Signs an event without sending it (the console's `publish --dry-run`).
+pub async fn sign_raw(builder: EventBuilder) -> Result<Event, String> {
+    sign(builder).await
+}
+
+/// Signs and sends an event of any kind to the ordinary relays; returns it
+/// with the relays that accepted it (the console's `publish`).
+pub async fn publish_raw(builder: EventBuilder) -> Result<(Event, Vec<String>), String> {
+    let n = net();
+    let event = sign(builder).await?;
+    let out = n.general.send_event(&event).await.map_err(|e| e.to_string())?;
+    if out.success.is_empty() {
+        return Err(out.failed.into_values().next().unwrap_or_else(|| "no relay accepted it".into()));
+    }
+    Ok((event, out.success.keys().map(|u| u.to_string()).collect()))
 }
 
 /* ------------------------------------------------------------------ */
@@ -1520,12 +1568,14 @@ pub async fn open_call_signal(event: Event) -> Result<(PublicKey, String), Strin
 pub async fn relay_report() -> Vec<String> {
     let n = net();
     let mut lines = vec![format!("  {:<34} {:<12} {:>7} {:>9} {:>9}  {}", "relay", "state", "ping", "down", "up", "ok/tries")];
+    let mut unique: Vec<String> = Vec::new();
     for (name, client) in [("general", &n.general), ("groups", &n.groups), ("dm", &n.dm)] {
         let relays = client.relays().all().await;
         lines.push(format!("[{name}] {} relays", relays.len()));
         let mut list: Vec<_> = relays.into_iter().collect();
         list.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
         for (url, relay) in list {
+            unique.push(url.to_string());
             let s = relay.stats();
             let ping = s.latency().map(|d| format!("{} ms", d.as_millis())).unwrap_or_else(|| "–".into());
             lines.push(format!(
@@ -1538,6 +1588,41 @@ pub async fn relay_report() -> Vec<String> {
                 s.success(),
                 s.attempts()
             ));
+        }
+    }
+    // What the relays say about themselves (NIP-11), e.g. a low max_limit
+    // that refuses whole requests ("blocked: limit too high").
+    unique.sort();
+    unique.dedup();
+    if !unique.is_empty() {
+        lines.push(crate::tr("NIP-11 (what the relays say):", "NIP-11 (was die Relays sagen):").to_string());
+        let fetched = stream::iter(unique)
+            .map(|url| async move {
+                match relay_info(url.clone()).await {
+                    Ok(info) => (url, Some(info)),
+                    Err(_) => (url, None),
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
+        for (url, info) in fetched {
+            let Some(i) = info else { continue };
+            if !i.outbox && !i.auth && i.max_limit.is_none() && i.software.is_none() {
+                continue;
+            }
+            let mut flags = String::new();
+            if i.outbox {
+                flags.push_str("outbox ");
+            }
+            if i.auth {
+                flags.push_str("auth ");
+            }
+            flags.push_str(&i.max_limit.map_or_else(|| "limit –".into(), |n| format!("limit {n}")));
+            if let Some(software) = i.software {
+                flags.push_str(&format!("  {software}"));
+            }
+            lines.push(format!("  {:<34}  {flags}", url));
         }
     }
     lines
