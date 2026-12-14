@@ -977,6 +977,9 @@ pub fn mime_of(name: &str) -> &'static str {
 pub const DM_INBOX: u16 = 10050;
 const GIFT_WRAP: u16 = 1059;
 const LEGACY_DM: u16 = 4;
+/// A typing indicator: ephemeral, gift-wrapped, not stored by relays.
+/// Content: "typing" (someone is typing) or "idle" (they stopped).
+const TYPING: u16 = 10003;
 
 /// Where an own message stands. Others' messages are always `Sent`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1005,6 +1008,8 @@ pub struct Dm {
     /// Set for a reaction (kind 7 in a gift wrap): the message it is about;
     /// `text` is then the emoji.
     pub react_to: Option<EventId>,
+    /// A typing indicator (kind 10003), not a message: never goes into the list.
+    pub typing: bool,
     pub state: DmState,
 }
 
@@ -1078,6 +1083,7 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
             emoji: Vec::new(),
             reply_to: None,
             react_to: None,
+            typing: false,
             state: DmState::Sent,
         });
     }
@@ -1087,6 +1093,24 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
         return Err("seal and message have different authors".into());
     }
     let kind = rumor.kind.as_u16();
+    if kind == TYPING {
+        // A typing indicator: the sender is the one typing (the p-tag only
+        // names the recipient, i.e. the one who opens this wrap).
+        let from = rumor.pubkey;
+        return Ok(Dm {
+            id: rumor.id.unwrap_or(event.id),
+            peer: from,
+            from_me: from == me,
+            text: rumor.content.clone(),
+            at: rumor.created_at,
+            legacy: false,
+            emoji: Vec::new(),
+            reply_to: None,
+            react_to: None,
+            typing: true,
+            state: DmState::Sent,
+        });
+    }
     if !matches!(kind, 14 | 15 | 7) {
         return Err(format!("not a chat message (kind {kind})"));
     }
@@ -1129,6 +1153,7 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
         emoji,
         reply_to: if kind == 7 { None } else { e_tag },
         react_to: if kind == 7 { Some(e_tag.ok_or("reaction without target")?) } else { None },
+        typing: false,
         state: DmState::Sent,
     })
 }
@@ -1208,7 +1233,7 @@ pub fn build_dm(peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), Strin
                 b = b.tag(Tag::custom("e", [target.to_hex()]));
             }
             b = b.tags(emoji.iter().map(|(c, u)| Tag::custom("emoji", [c.clone(), u.clone()])));
-            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text, at: Timestamp::now(), legacy: false, emoji, reply_to, react_to: None, state: DmState::Sending };
+            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text, at: Timestamp::now(), legacy: false, emoji, reply_to, react_to: None, typing: false, state: DmState::Sending };
             (b, dm)
         }
         DmDraft::Reaction { target, glyph, emoji_url } => {
@@ -1219,7 +1244,7 @@ pub fn build_dm(peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), Strin
                 b = b.tag(Tag::custom("emoji", [code.clone(), url.clone()]));
                 emoji.push((code, url));
             }
-            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text: glyph, at: Timestamp::now(), legacy: false, emoji, reply_to: None, react_to: Some(target), state: DmState::Sending };
+            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text: glyph, at: Timestamp::now(), legacy: false, emoji, reply_to: None, react_to: Some(target), typing: false, state: DmState::Sending };
             (b, dm)
         }
     };
@@ -1261,6 +1286,35 @@ async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>) -> Result<(),
     ensure(&n.dm, &my_relays).await;
     let _ = n.dm.send_event(&for_me).to(my_relays.iter().map(String::as_str)).await;
     Ok(())
+}
+
+/// Sends a typing indicator for `peer`: an ephemeral kind 10003, gift-wrapped
+/// for them and for me (like a message), so no relay stores it. `on` = typing,
+/// `false` = stopped (the text was cleared or a message went out).
+/// Returns the wraps' ids (my copy comes back from my inbox and is skipped by
+/// their ids, like ordinary messages).
+pub async fn send_typing(peer: PublicKey, on: bool, my_relays: Vec<String>) -> Result<Vec<EventId>, String> {
+    let (signer, me) = signer()?;
+    let mut rumor = UnsignedEvent::new(
+        me,
+        Timestamp::now(),
+        Kind::Custom(TYPING),
+        vec![Tag::custom("p", [peer.to_hex()])],
+        if on { "typing" } else { "idle" },
+    );
+    rumor.ensure_id();
+    let for_peer = GiftWrapBuilder::new(peer, rumor.clone()).finalize_async(&signer).await.map_err(|e| e.to_string())?;
+    let for_me = GiftWrapBuilder::new(me, rumor).finalize_async(&signer).await.map_err(|e| e.to_string())?;
+    let mut theirs = inbox_of(peer).await;
+    if theirs.is_empty() {
+        theirs = bootstrap();
+    }
+    let n = net();
+    ensure(&n.dm, &theirs).await;
+    let _ = n.dm.send_event(&for_peer).to(theirs.iter().map(String::as_str)).await;
+    ensure(&n.dm, &my_relays).await;
+    let _ = n.dm.send_event(&for_me).to(my_relays.iter().map(String::as_str)).await;
+    Ok(vec![for_peer.id, for_me.id])
 }
 
 /// Publishes the account's DM inbox list (kind 10050).
@@ -1480,6 +1534,36 @@ mod dm_tests {
         let dm = open_with(&bob, &wrap).unwrap();
         assert_eq!(dm.react_to, Some(target));
         assert_eq!(dm.text, "🔥");
+    }
+
+    #[test]
+    fn typing_indicator_round_trip() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let rumor = EventBuilder::new(Kind::Custom(TYPING), "typing")
+            .tag(Tag::custom("p", [bob.public_key().to_hex()]))
+            .finalize_unsigned(alice.public_key());
+        let wrap = GiftWrapBuilder::new(bob.public_key(), rumor).finalize(&alice).unwrap();
+
+        let dm = open_with(&bob, &wrap).unwrap();
+        assert!(dm.typing);
+        assert!(!dm.from_me);
+        assert_eq!(dm.peer, alice.public_key());
+        assert_eq!(dm.text, "typing");
+    }
+
+    #[test]
+    fn typing_idle_is_a_stop() {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let rumor = EventBuilder::new(Kind::Custom(TYPING), "idle")
+            .tag(Tag::custom("p", [bob.public_key().to_hex()]))
+            .finalize_unsigned(alice.public_key());
+        let wrap = GiftWrapBuilder::new(bob.public_key(), rumor).finalize(&alice).unwrap();
+
+        let dm = open_with(&bob, &wrap).unwrap();
+        assert!(dm.typing);
+        assert_eq!(dm.text, "idle");
     }
 
     #[test]

@@ -267,6 +267,10 @@ struct App {
     dm_composer: draft::Draft,
     dm_new: String,
     dm_error: Option<String>,
+    /// My last typing indicator: (partner, on/off, when sent).
+    dm_last_typing: Option<(PublicKey, bool, std::time::Instant)>,
+    /// The partner's typing indicator, until when (5 s after the last signal).
+    dm_peer_typing: Option<(PublicKey, std::time::Instant)>,
     /// The account's relays: kind 10002 read/write and the DM inbox (10050).
     read_relays: Vec<String>,
     write_relays: Vec<String>,
@@ -692,6 +696,8 @@ enum Message {
     DmComposer(iced::widget::text_editor::Action),
     SendDm,
     DmDelivered(EventId, Box<Outgoing>, Result<(), String>),
+    /// The wrap ids of a sent typing indicator (skipped when they come back).
+    DmTypingSent(Result<Vec<EventId>, String>),
     RetryDm(EventId),
     DmReact(EventId, String, Option<String>),
     DmReply(EventId),
@@ -1685,6 +1691,15 @@ impl App {
         out
     }
 
+    /// A "stopped typing" signal, so the partner's indicator is gone at once.
+    fn typing_idle(&self, peer: PublicKey) -> Task<Message> {
+        if self.can_sign() && self.dm_last_typing.is_some_and(|(p, on, _)| p == peer && on) {
+            let relays = self.dm_relays();
+            return Task::perform(net::send_typing(peer, false, relays), |r| Message::DmTypingSent(r));
+        }
+        Task::none()
+    }
+
     fn dm_unread(&self, peer: &PublicKey) -> usize {
         if self.section == Section::Direct && self.dm_peer.as_ref() == Some(peer) {
             return 0;
@@ -2584,6 +2599,12 @@ impl App {
                 }
             }
             Message::ProfilesTick => {
+                // A partner's typing indicator is only a hint: it fades of itself.
+                if let Some((_, until)) = self.dm_peer_typing
+                    && std::time::Instant::now() >= until
+                {
+                    self.dm_peer_typing = None;
+                }
                 let mut tasks = Vec::new();
                 match self.notify_queue.len() {
                     0 => {}
@@ -2716,6 +2737,9 @@ impl App {
                     self.ui.search = None;
                 } else if self.reply_to.is_some() {
                     self.reply_to = None;
+                } else if self.console.nip_open() {
+                    // Esc closes the NIP panel, not the whole console.
+                    self.console.close_nip();
                 } else if self.section == Section::Console {
                     return self.update(Message::Media(media_ui::MediaMsg::Back));
                 } else if let Some(g) = self.group.clone().filter(|_| self.section == Section::Groups) {
@@ -3059,6 +3083,18 @@ impl App {
             },
             Message::DmOpened(res) => {
                 let Ok(dm) = res else { return Task::none() };
+                if dm.typing {
+                    // The partner's typing indicator: shown for 5 s. My own
+                    // copy (for me) is skipped.
+                    if !dm.from_me {
+                        if dm.text == "typing" {
+                            self.dm_peer_typing = Some((dm.peer, std::time::Instant::now() + Duration::from_secs(5)));
+                        } else if self.dm_peer_typing.as_ref().is_some_and(|(p, _)| *p == dm.peer) {
+                            self.dm_peer_typing = None;
+                        }
+                    }
+                    return Task::none();
+                }
                 if let Some(target) = dm.react_to {
                     if self.dm_seen.insert(dm.id) {
                         let author = if dm.from_me { self.me().unwrap_or(dm.peer) } else { dm.peer };
@@ -3107,7 +3143,30 @@ impl App {
                 let at = list.partition_point(|m| m.at <= dm.at);
                 list.insert(at, dm);
             }
-            Message::DmComposer(a) => self.dm_composer.perform(a),
+            Message::DmComposer(a) => {
+                let edit = a.is_edit();
+                self.dm_composer.perform(a);
+                // The partner's typing indicator (ephemeral kind 10003 in a gift
+                // wrap): at most one signal every 3 s while typing.
+                if edit && self.can_sign() {
+                    let Some(peer) = self.dm_peer else { return Task::none(); };
+                    let on = !self.dm_composer.is_empty();
+                    let last = self.dm_last_typing.as_ref();
+                    let fresh_ping = last.is_some_and(|(p, was, at)| *p == peer && *was && at.elapsed() < Duration::from_secs(3));
+                    let want_ping = on && !fresh_ping;
+                    let want_idle = !on && last.is_some_and(|(p, was, _)| *p == peer && *was);
+                    if want_ping || want_idle {
+                        let relays = self.dm_relays();
+                        self.dm_last_typing = Some((peer, on, std::time::Instant::now()));
+                        return Task::perform(net::send_typing(peer, on, relays), |r| Message::DmTypingSent(r));
+                    }
+                }
+            }
+            Message::DmTypingSent(res) => match res {
+                // My own wraps come back from my inbox: skip them by their ids.
+                Ok(ids) => self.dm_wraps.extend(ids),
+                Err(e) => console::log(console::Level::Debug, "dm", format!("typing indicator: {e}")),
+            },
             Message::SendDm => {
                 let text = self.dm_composer.trim().to_string();
                 let Some(peer) = self.dm_peer else { return Task::none() };
@@ -3124,7 +3183,10 @@ impl App {
                         let id = dm.id;
                         let task = self.deliver_dm(id, out);
                         let _ = self.update(Message::DmOpened(Ok(dm)));
-                        return task;
+                        // The partner's typing indicator disappears at once.
+                        let idle = self.typing_idle(peer);
+                        self.dm_last_typing = None;
+                        return Task::batch([task, idle]);
                     }
                     Err(e) => self.dm_error = Some(format!("{}: {e}", tr("Not sent", "Nicht gesendet"))),
                 }
@@ -6238,14 +6300,17 @@ impl App {
             .style(style::main_bg)
             .into();
         };
+        let mut ident = column![
+            mouse_area(text(self.name(&peer)).font(style::MANROPE_BOLD).size(17)).on_press(Message::OpenUser(peer)).interaction(iced::mouse::Interaction::Pointer),
+            text(format!("{} · {}", short_npub(&peer), tr("end-to-end encrypted (NIP-17)", "Ende-zu-Ende verschlüsselt (NIP-17)"))).size(12).color(style::muted()),
+        ];
+        if self.dm_peer_typing.is_some_and(|(p, until)| p == peer && std::time::Instant::now() < until) {
+            ident = ident.push(text(format!("{} {}", self.name(&peer), tr("is typing…", "tippt …"))).size(12).color(style::lilac()));
+        }
         let header = container(
             row![
                 mouse_area(self.avatar(&peer, 36)).on_press(Message::OpenUser(peer)).interaction(iced::mouse::Interaction::Pointer),
-                column![
-                    mouse_area(text(self.name(&peer)).font(style::MANROPE_BOLD).size(17)).on_press(Message::OpenUser(peer)).interaction(iced::mouse::Interaction::Pointer),
-                    text(format!("{} · {}", short_npub(&peer), tr("end-to-end encrypted (NIP-17)", "Ende-zu-Ende verschlüsselt (NIP-17)"))).size(12).color(style::muted()),
-                ]
-                .width(Length::Fill),
+                ident.width(Length::Fill),
                 self.dm_call_button(peer),
             ]
             .spacing(12)
