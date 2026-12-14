@@ -781,6 +781,7 @@ enum Message {
     WindowSize(iced::Size),
     ToastTick,
     SetSpam(store::SpamFilter),
+    SetStartArea(store::StartArea),
     WotLoaded(HashSet<PublicKey>),
     ShowFiltered(bool),
     SetNotifications(bool),
@@ -1202,6 +1203,21 @@ impl App {
         }
         let mut tasks = vec![Task::perform(net::load_account(pubkey), move |d| Message::AccountLoaded(pubkey, Box::new(d)))];
         tasks.extend(self.rail.clone().into_iter().map(|r| self.watch_relay(r)));
+        // Open the configured start area (default: "Mein Kreis"), not the
+        // groups home. The feed loads in AccountLoaded (the lists are there).
+        match self.settings.start_area {
+            store::StartArea::Groups => {}
+            store::StartArea::Everyone => {
+                self.section = Section::Feed;
+                self.feed_tab = feed::Tab::All;
+            }
+            store::StartArea::Circle => {
+                self.section = Section::Feed;
+                self.feed_tab = feed::Tab::Circle;
+            }
+            store::StartArea::Live => tasks.push(Task::done(Message::Media(media_ui::MediaMsg::ShowLive))),
+            store::StartArea::Music => tasks.push(Task::done(Message::Media(media_ui::MediaMsg::ShowMusic(self.media.audio_tab)))),
+        }
         Task::batch(tasks)
     }
 
@@ -2204,6 +2220,10 @@ impl App {
                     let mut relays = self.feed_relays();
                     relays.extend(self.write_relays.iter().filter(|r| !relays.contains(r)).cloned().collect::<Vec<_>>());
                     tasks.push(Task::perform(net::fetch_general(filters, relays), Message::MyReactions));
+                }
+                // The start area is a feed: load it now that lists and relays are known.
+                if self.section == Section::Feed {
+                    tasks.push(self.start_feed(self.feed_tab));
                 }
                 return Task::batch(tasks);
             }
@@ -3773,6 +3793,10 @@ impl App {
                 self.settings.spam = level;
                 store::save_settings(&self.settings);
                 return self.load_wot();
+            }
+            Message::SetStartArea(area) => {
+                self.settings.start_area = area;
+                store::save_settings(&self.settings);
             }
             Message::WotLoaded(wot) => {
                 self.wot_loading = false;
@@ -6857,6 +6881,26 @@ impl App {
         col = col.push(settings_heading(tr("Start", "Start")));
         col = col.push(check(tray::autostart_on(), tr("Start Fujin Air when I log in", "Fujin Air beim Anmelden starten"), TraySetting::Autostart, true));
         col = col.push(settings_hint(tr("It starts in the tray when the tray icon is on.", "Es startet im Tray, wenn das Tray-Symbol an ist.")));
+        col = col.push(settings_heading(tr("Start area", "Startbereich")));
+        col = col.push(settings_hint(tr("Open when Fujin Air starts.", "Wird geöffnet, wenn Fujin Air startet.")));
+        let area = |a: store::StartArea, icon: &'static str, label: &'static str| -> Element<'_, Message> {
+            button(row![text(icon).size(14), text(label).size(12)].spacing(5).align_y(Alignment::Center))
+                .padding([7, 10])
+                .style(style::tile(self.settings.start_area == a))
+                .on_press(Message::SetStartArea(a))
+                .into()
+        };
+        let areas = row![
+            area(store::StartArea::Groups, "🏠", tr("Groups", "Gruppen")),
+            area(store::StartArea::Everyone, "🌍", tr("Everyone", "Alle")),
+            area(store::StartArea::Circle, "💜", tr("My circle", "Mein Kreis")),
+            area(store::StartArea::Live, "🔴", tr("Live", "Live")),
+            area(store::StartArea::Music, "🎵", tr("Music & podcasts", "Musik & Podcasts")),
+        ]
+        .spacing(6)
+        .wrap()
+        .vertical_spacing(6);
+        col = col.push(areas);
         #[cfg(target_os = "linux")]
         {
             col = col.push(settings_heading(tr("App menu", "App-Menü")));

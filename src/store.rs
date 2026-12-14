@@ -207,6 +207,9 @@ pub struct Settings {
     /// Start without a window, only in the tray.
     #[serde(default)]
     pub start_hidden: bool,
+    /// The area open at start (Settings → Tray & start; "My circle" by default).
+    #[serde(default)]
+    pub start_area: StartArea,
 }
 
 fn default_live_chat_width() -> f32 {
@@ -351,6 +354,23 @@ pub enum SpamFilter {
     Network,
 }
 
+/// The area open when the app starts (Settings → Tray & start).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartArea {
+    /// The groups home page.
+    Groups,
+    /// The "All" feed.
+    Everyone,
+    /// The "My circle" feed.
+    #[default]
+    Circle,
+    /// Live streams (NIP-53).
+    Live,
+    /// Music and podcasts.
+    Music,
+}
+
 pub fn load_settings() -> Settings {
     config_file("settings.json")
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -424,5 +444,23 @@ pub fn save_readmarks(marks: &HashMap<String, f32>) {
     }
     if let Ok(text) = serde_json::to_string(marks) {
         let _ = std::fs::write(path, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_area_defaults_to_circle() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.start_area, StartArea::Circle);
+    }
+
+    #[test]
+    fn start_area_round_trips() {
+        let s: Settings = serde_json::from_str(r#"{"start_area":"live"}"#).unwrap();
+        assert_eq!(s.start_area, StartArea::Live);
+        assert_eq!(serde_json::to_string(&StartArea::Everyone).unwrap(), r#""everyone""#);
     }
 }
