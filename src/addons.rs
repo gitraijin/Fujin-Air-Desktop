@@ -39,6 +39,23 @@ pub fn all() -> Vec<Addon> {
                 ("profile <npub|nprofile|hex>", tr("someone's profile event (kind 0)", "das Profil-Event von jemandem (Kind 0)")),
             ],
         },
+        Addon {
+            id: "nostr",
+            name: tr("Nostr reference", "Nostr-Nachschlagewerk"),
+            about: tr("NIP specifications and NIP-05 identity files.", "NIP-Spezifikationen und NIP-05-Identitätsdateien."),
+            commands: vec![
+                ("nip <number>", tr("a NIP specification in a side panel (e.g. nip 29)", "eine NIP-Spezifikation im Seitenpanel (z. B. nip 29)")),
+                ("nip05 [user@domain.com]", tr("the nostr.json for a domain (current account)", "die nostr.json für eine Domain (aktuelles Konto)")),
+            ],
+        },
+        Addon {
+            id: "publish",
+            name: tr("Raw publish", "Roh-Senden"),
+            about: tr("Sign and send an event of any kind.", "Events jeder Art signieren und senden."),
+            commands: vec![
+                (PUBLISH_USAGE, tr("(dry-run: sign only, nothing is sent)", "(dry-run: nur signieren, nichts wird gesendet)")),
+            ],
+        },
     ]
 }
 
@@ -47,8 +64,62 @@ pub fn owner(cmd: &str) -> Option<&'static str> {
     match cmd {
         "decode" | "encode" => Some("keys"),
         "event" | "profile" => Some("inspect"),
+        "nip" | "nip05" => Some("nostr"),
+        "publish" => Some("publish"),
         _ => None,
     }
+}
+
+pub const PUBLISH_USAGE: &str = "publish <kind> <content> [--tag k=v] … [--dry-run]";
+
+/// Parsed `publish` command: a kind, a content and plain tags.
+pub struct Publish {
+    pub kind: u16,
+    pub content: String,
+    pub tags: Vec<(String, String)>,
+    pub dry: bool,
+}
+
+/// Splits a `publish` line. Everything that is not a flag is content,
+/// in the order typed (spaces restored).
+pub fn parse_publish(words: &[&str]) -> Result<Publish, &'static str> {
+    let Some((&first, rest)) = words.split_first() else {
+        return Err(PUBLISH_USAGE);
+    };
+    let Ok(kind) = first.parse::<u16>() else {
+        return Err(PUBLISH_USAGE);
+    };
+    let mut content = String::new();
+    let mut typed = false;
+    let mut tags = Vec::new();
+    let mut dry = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i];
+        if w == "--dry-run" || w == "--dry" {
+            dry = true;
+        } else if w == "--tag" {
+            let Some(v) = rest.get(i + 1) else { return Err("publish: --tag needs a tag") };
+            match v.split_once('=') {
+                Some((k, val)) => tags.push((k.to_string(), val.to_string())),
+                None => tags.push((v.to_string(), String::new())),
+            }
+            i += 1;
+        } else if let Some(v) = w.strip_prefix("--tag=") {
+            match v.split_once('=') {
+                Some((k, val)) => tags.push((k.to_string(), val.to_string())),
+                None => tags.push((v.to_string(), String::new())),
+            }
+        } else {
+            if typed {
+                content.push(' ');
+            }
+            content.push_str(w);
+            typed = true;
+        }
+        i += 1;
+    }
+    Ok(Publish { kind, content, tags, dry })
 }
 
 /// `decode`: what a NIP-19 code holds. Secret keys are never shown.
@@ -125,4 +196,29 @@ pub fn show(mut events: Vec<Event>) -> Vec<String> {
     events.truncate(1);
     let json = serde_json::to_string_pretty(&events[0]).unwrap_or_default();
     json.lines().map(str::to_string).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_parsing() {
+        let p = parse_publish(&["1", "hello", "world", "--tag", "t=nostr", "--dry-run"]).unwrap();
+        assert_eq!((p.kind, p.content.as_str(), p.dry), (1, "hello world", true));
+        assert_eq!(p.tags, vec![("t".to_string(), "nostr".to_string())]);
+
+        let p = parse_publish(&["10002", "--tag=relay", "wss://x"]).unwrap();
+        assert_eq!((p.kind, p.content.as_str()), (10002, "wss://x"));
+        assert_eq!(p.tags, vec![("relay".to_string(), String::new())]);
+
+        let p = parse_publish(&["7", "+"]).unwrap();
+        assert_eq!((p.kind, p.content.as_str(), p.dry), (7, "+", false));
+
+        assert!(parse_publish(&[]).is_err());
+        assert!(parse_publish(&["abc"]).is_err());
+        assert!(parse_publish(&["1", "--tag"]).is_err());
+        let p = parse_publish(&["1", "--tag", "relay"]).unwrap();
+        assert_eq!(p.tags, vec![("relay".to_string(), String::new())]);
+    }
 }

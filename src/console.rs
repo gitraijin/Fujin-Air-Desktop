@@ -304,6 +304,22 @@ pub struct ConsoleState {
     greeted: bool,
     /// The newest version raijinhub.com told about.
     latest: Option<crate::update::Latest>,
+    /// A NIP specification in the side panel: (number, markdown).
+    nip: Option<(u32, String)>,
+    /// A `nip` is still on its way.
+    nip_loading: Option<u32>,
+}
+
+impl ConsoleState {
+    /// Whether the NIP panel is open (Esc closes it before the console).
+    pub fn nip_open(&self) -> bool {
+        self.nip.is_some() || self.nip_loading.is_some()
+    }
+
+    pub fn close_nip(&mut self) {
+        self.nip = None;
+        self.nip_loading = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +343,10 @@ pub enum ConsoleMsg {
     /// The answer from raijinhub.com about the newest version; true = asked
     /// by the app itself (quiet unless there is something new).
     Updated(Result<crate::update::Latest, String>, bool),
+    /// A fetched NIP specification (number, markdown or the error).
+    Nip(u32, Result<String, String>),
+    /// Close the NIP panel.
+    NipClose,
 }
 
 /// The commands, for `help` and the help column: (command, what it does).
@@ -479,6 +499,22 @@ impl App {
                 self.refresh_console(true);
             }
             ConsoleMsg::Copy => return iced::clipboard::write(self.console_text()),
+            ConsoleMsg::Nip(num, res) => {
+                self.console.nip_loading = None;
+                match res {
+                    Ok(body) => {
+                        self.console.nip = Some((num, body));
+                        out(format!("NIP-{num}: {}", tr("in the side panel, Esc or ✕ closes it", "im Seitenpanel, Esc oder ✕ schließt es")));
+                    }
+                    Err(e) => out(format!("NIP-{num}: {e}")),
+                }
+                self.refresh_console(true);
+            }
+            ConsoleMsg::NipClose => {
+                self.console.nip = None;
+                self.console.nip_loading = None;
+                self.refresh_console(true);
+            }
             ConsoleMsg::ToggleHelp => self.console.help_open = !self.console.help_open,
             ConsoleMsg::Insert(cmd) => {
                 // "theme <name>" → "theme ", ready to type the rest.
@@ -697,6 +733,64 @@ impl App {
                 match c {
                     "decode" => crate::addons::decode(&arg).into_iter().for_each(out),
                     "encode" => crate::addons::encode(&rest).into_iter().for_each(out),
+                    "nip" => {
+                        let num = arg.trim().parse::<u32>().unwrap_or(0);
+                        if !(1..=99).contains(&num) {
+                            out(format!("{} 1 … 99, e.g. nip 29", tr("Number:", "Nummer:")));
+                            return Task::none();
+                        }
+                        if self.console.nip.as_ref().is_some_and(|(n, _)| *n == num) {
+                            out(format!("NIP-{num} {}", tr("is already open in the side panel", "steht schon im Seitenpanel")));
+                            return Task::none();
+                        }
+                        self.console.nip_loading = Some(num);
+                        out(format!("{} NIP-{num} …", tr("Fetching", "Lade")));
+                        return Task::perform(net::fetch_nip(num), move |r| Message::Console(ConsoleMsg::Nip(num, r)));
+                    }
+                    "nip05" => return self.nip05(&arg),
+                    "publish" => {
+                        let p = match crate::addons::parse_publish(&rest) {
+                            Ok(p) => p,
+                            Err(usage) => {
+                                out(usage);
+                                return Task::none();
+                            }
+                        };
+                        if !self.can_sign() {
+                            out(tr("Publishing needs a signing key (npub is read-only).", "Zum Senden braucht die App einen Signier-Schlüssel (npub liest nur)."));
+                            return Task::none();
+                        }
+                        let kind = p.kind;
+                        let content = p.content;
+                        let tags = p.tags;
+                        let dry = p.dry;
+                        return Task::perform(async move {
+                            let mut builder = nostr_sdk::prelude::EventBuilder::new(nostr_sdk::prelude::Kind::Custom(kind), content);
+                            for (k, v) in tags {
+                                builder = builder.tags([nostr_sdk::prelude::Tag::custom(k, [v])]);
+                            }
+                            if dry {
+                                match net::sign_raw(builder).await {
+                                    Ok(e) => {
+                                        let mut lines = vec![format!("{} {}", tr("Signed (not sent):", "Signiert (nicht gesendet):"), nostr_sdk::prelude::ToBech32::to_bech32(&e.id).unwrap_or_default())];
+                                        lines.extend(serde_json::to_string_pretty(&e).unwrap_or_default().lines().map(str::to_string));
+                                        lines
+                                    }
+                                    Err(e) => vec![format!("{} {e}", tr("Signing failed:", "Signieren schlug fehl:"))],
+                                }
+                            } else {
+                                match net::publish_raw(builder).await {
+                                    Ok((e, relays)) => {
+                                        let mut lines = vec![format!("{} {} {}", tr("Sent to", "Gesendet an"), relays.len(), tr("relays:", "Relays:"))];
+                                        lines.extend(relays.iter().map(|r| format!("  {r}")));
+                                        lines.push(format!("note {}", nostr_sdk::prelude::ToBech32::to_bech32(&e.id).unwrap_or_default()));
+                                        lines
+                                    }
+                                    Err(e) => vec![format!("{} {e}", tr("Not sent:", "Nicht gesendet:"))],
+                                }
+                            }
+                        }, |lines| Message::Console(ConsoleMsg::Output(lines)));
+                    }
                     _ => match crate::addons::target(c, &arg) {
                         Ok((filter, mut relays)) => {
                             relays.extend(self.feed_relays());
@@ -712,6 +806,36 @@ impl App {
             _ => out(format!("{} {cmd} — help", tr("Unknown command:", "Unbekannter Befehl:"))),
         }
         Task::none()
+    }
+
+    /// The NIP-05 identity file for a domain (the console's `nip05`).
+    fn nip05(&self, address: &str) -> Task<Message> {
+        let Some(me) = self.me() else {
+            out(tr("Not logged in.", "Nicht angemeldet."));
+            return Task::none();
+        };
+        let npub = nostr_sdk::prelude::ToBech32::to_bech32(&me).unwrap_or_default();
+        let address = if address.is_empty() {
+            self.profiles.get(&me).and_then(|m| m.nip05.clone()).unwrap_or_default()
+        } else {
+            address.to_string()
+        };
+        let Some((local, domain)) = address.split_once('@') else {
+            out(tr("nip05 [user@domain.com]: an address with @ is needed (empty: the account's own NIP-05).", "nip05 [user@domain.com]: es braucht eine Adresse mit @ (leer: die eigene NIP-05 des Kontos)."));
+            return Task::none();
+        };
+        if domain.is_empty() {
+            out(tr("nip05 [user@domain.com]: the domain is empty.", "nip05 [user@domain.com]: die Domain ist leer."));
+            return Task::none();
+        }
+        let local = if local.is_empty() { "_" } else { local };
+        let json = serde_json::to_string_pretty(&serde_json::json!({ "names": { local: npub } })).unwrap_or_default();
+        for line in json.lines() {
+            out(line.to_string());
+        }
+        out(format!("https://{domain}/.well-known/nostr.json"));
+        out(tr("Serve this file there (queried with ?name=user). Copied to the clipboard.", "Diese Datei dort ausliefern (Abfrage mit ?name=user). In die Zwischenablage kopiert."));
+        iced::clipboard::write(json)
     }
 
     pub fn view_console(&self) -> Element<'_, Message> {
@@ -791,12 +915,40 @@ impl App {
 
         let main = column![bar, screen, prompt].spacing(10).padding([14, 18]).width(Length::Fill).height(Length::Fill);
         let mut body = row![main];
-        if c.help_open {
+        if c.nip.is_some() || c.nip_loading.is_some() {
+            body = body.push(self.console_nip());
+        } else if c.help_open {
             body = body.push(self.console_help());
         }
         let state = text(if c.paused { tr("paused", "angehalten") } else { tr("● live", "● live") }).size(12).color(if c.paused { style::muted() } else { Level::Info.color() });
         let head = page_header(">_", tr("Console · Geek mode", "Konsole · Geek-Modus"), state.into());
         container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
+    }
+
+    /// A NIP specification in the side panel (the console's `nip`).
+    fn console_nip(&self) -> Element<'_, Message> {
+        let c = &self.console;
+        let (head, md) = match (&c.nip, c.nip_loading) {
+            (Some((num, body)), _) => (format!("NIP-{num}"), body.as_str()),
+            (None, Some(num)) => (format!("NIP-{num} …"), ""),
+            _ => (String::new(), ""),
+        };
+        let mut col = Column::new().spacing(8).padding([14, 16]);
+        col = col.push(
+            row![
+                text(head).font(Font::MONOSPACE).size(14).color(Level::Cmd.color()),
+                space().width(Length::Fill),
+                button(text("✕").size(14)).style(style::ghost).on_press(Message::Console(ConsoleMsg::NipClose)),
+            ]
+            .align_y(Alignment::Center),
+        );
+        if md.is_empty() {
+            col = col.push(text(tr("Fetching…", "Wird geladen …")).size(12).color(dim()));
+        } else {
+            let lines: Vec<Element<'_, Message>> = md.lines().map(|l| text(l).font(Font::MONOSPACE).size(12).color(body()).into()).collect();
+            col = col.push(kinetic::kinetic(vscroll(Column::with_children(lines).spacing(1)).height(Length::Fill)));
+        }
+        container(col).width(640).height(Length::Fill).style(style::panel_bg).into()
     }
 
     /// The small help on the right: every command, a click puts it into the line.
