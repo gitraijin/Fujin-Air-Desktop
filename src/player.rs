@@ -115,11 +115,33 @@ mod imp {
         }
     }
 
+    /// A bare local path (the FUJIN_PLAY test hook) is not a URI: playbin
+    /// needs file://…, a bare path gives "Invalid URI" and nothing plays.
+    fn local_uri(url: &str) -> String {
+        if !url.contains("://") && std::path::Path::new(url).is_file() {
+            if let Ok(p) = std::fs::canonicalize(url) {
+                let escaped: String = p
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| match c {
+                        ' ' => "%20".to_string(),
+                        '#' => "%23".to_string(),
+                        '?' => "%3F".to_string(),
+                        _ => c.to_string(),
+                    })
+                    .collect();
+                return format!("file://{escaped}");
+            }
+        }
+        url.to_string()
+    }
+
     pub fn play(url: &str) -> Result<(), String> {
         gst::init().map_err(|e| e.to_string())?;
+        let url = local_uri(url);
         trace(format!("play {url}"));
         stop();
-        let playbin = gst::ElementFactory::make("playbin3").property("uri", super::demo_url(url)).build().map_err(|e| format!("playbin: {e}"))?;
+        let playbin = gst::ElementFactory::make("playbin3").property("uri", super::demo_url(&url)).build().map_err(|e| format!("playbin: {e}"))?;
         // Pictures: scaled down, RGBA, only the newest frame kept.
         let sink = gst::parse::bin_from_description(
             "videoconvert ! videoscale ! capsfilter caps=video/x-raw,format=RGBA,pixel-aspect-ratio=1/1,width=[16,960] ! appsink name=frames max-buffers=1 drop=true sync=true",
