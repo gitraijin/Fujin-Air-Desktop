@@ -813,7 +813,7 @@ impl App {
     /// Left of the home page and the feeds: feeds, friends and saved notes.
     pub fn view_home_side(&self) -> Element<'_, Message> {
         let mut col = Column::new().spacing(4).padding([14, 10]);
-        col = col.push(container(text("FUJIN AIR").size(13).font(style::MANROPE_BOLD).color(style::muted())).padding([2, 8]));
+        col = col.push(container(text("Fujin Air").size(13).font(style::MANROPE_BOLD).color(style::muted())).padding([2, 8]));
         col = col.push(space().height(4));
         let nav = |icon: &'static str, label: &'static str, selected: bool, msg: Message| -> Element<'_, Message> {
             button(row![text(icon).size(15), text(label).size(14)].spacing(10).align_y(Alignment::Center))
