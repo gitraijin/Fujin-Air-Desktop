@@ -1174,7 +1174,17 @@ impl App {
     pub fn view_mini_player(&self) -> Element<'_, Message> {
         let Some(t) = &self.media.now else { return container(Column::new()).into() };
         let art: Element<'_, Message> = match (&self.media.frame, t.artwork.as_deref().and_then(|u| self.picture(Fit::Square, u))) {
-            (Some(f), _) => image(f.clone()).width(40).height(40).content_fit(iced::ContentFit::Cover).border_radius(6.0).into(),
+            // The whole picture, letterboxed on dark: a 16:9 video must not
+            // be cropped to a square (the floating window does the same).
+            (Some(f), _) => container(image(f.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Contain))
+                .width(40)
+                .height(40)
+                .style(|_: &Theme| container::Style {
+                    background: Some(iced::color!(0x0B0B10).into()),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                })
+                .into(),
             (None, Some(h)) => rounded(h, 40.0, 6.0),
             _ => container(text(if t.live.is_some() { "🔴" } else { "🎵" }).size(18)).center(40).style(style::soft_box).into(),
         };
