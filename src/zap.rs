@@ -288,8 +288,12 @@ pub async fn pay_signer(
     });
     let content = nip44::encrypt(keys.secret_key(), &signer, &rpc.to_string(), nip44::Version::V2)
         .map_err(|e| e.to_string())?;
+    // NIP-46 request: the client key is the author (it signs the event),
+    // the signer only appears in the p tag — same as the crate's
+    // NostrConnectEventBuilder. Named as the signer, the event fails
+    // signature verification and is rejected.
     let unsigned = UnsignedEvent::new(
-        signer,
+        keys.public_key(),
         Timestamp::now(),
         Kind::NostrConnect,
         [Tag::public_key(signer)],
