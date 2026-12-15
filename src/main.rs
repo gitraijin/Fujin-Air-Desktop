@@ -2951,6 +2951,10 @@ impl App {
                     async move {
                         let Some(me) = me else { return Err(tr("Read-only account: cannot send zaps.", "Nur-Lesen-Konto: kann keine Zaps senden.").into()) };
                         let endpoint = zap::zap_endpoint(&meta).await?;
+                        // A Lightning address belongs to its operator
+                        // (the endpoint's nostrPubkey), which the 9734's
+                        // "p" tag must name (NIP-57).
+                        let to = zap::recipient(&endpoint, to);
                         let inv = zap::ZapInvoice { to, sats, comment, relays, signer: signer.clone(), me, endpoint };
                         let invoice = zap::zap_invoice(&inv).await?;
                         Ok(zap::pay(Some(&signer), &nwc, &invoice, sats * 1000).await)

@@ -52,6 +52,17 @@ pub struct ZapEndpoint {
     /// bech32 "lnurl1…" of the endpoint URL, for the zap request's lnurl tag.
     pub lnurl: String,
     pub comment_allowed: u32,
+    /// The key that signs the endpoint's 9735 receipts (NIP-57
+    /// `nostrPubkey`). Zaps to a Lightning address must name this key in
+    /// the 9734's "p" tag, not the profile's key.
+    pub nostr_pubkey: Option<PublicKey>,
+}
+
+/// Who a zap goes to (the 9734's "p" tag): the endpoint's `nostrPubkey`
+/// (the address operator, NIP-57) when it provides one, else the
+/// profile's own key.
+pub fn recipient(endpoint: &ZapEndpoint, profile: PublicKey) -> PublicKey {
+    endpoint.nostr_pubkey.unwrap_or(profile)
 }
 
 /// The endpoint URL of a profile that accepts Nostr zaps: the Lightning
@@ -120,12 +131,19 @@ pub async fn zap_endpoint(profile: &Metadata) -> Result<ZapEndpoint, String> {
     let max = body.get("maxSendable").and_then(|v| v.as_u64()).unwrap_or(100_000_000_000);
     let hrp = bech32::Hrp::parse("lnurl").map_err(|e| e.to_string())?;
     let lnurl = bech32::encode::<bech32::Bech32>(hrp, url.as_bytes()).map_err(|e| e.to_string())?;
+    // The key that signs this endpoint's 9735 receipts; an invalid value
+    // is treated as absent (the profile's key is used).
+    let nostr_pubkey = body
+        .get("nostrPubkey")
+        .and_then(|v| v.as_str())
+        .and_then(|h| h.parse().ok());
     Ok(ZapEndpoint {
         callback,
         min_sats: min.div_ceil(1000),
         max_sats: max / 1000,
         lnurl,
         comment_allowed: body.get("commentAllowed").and_then(|c| c.as_u64()).unwrap_or(0) as u32,
+        nostr_pubkey,
     })
 }
 
@@ -135,7 +153,9 @@ pub async fn zap_endpoint(profile: &Metadata) -> Result<ZapEndpoint, String> {
 /// makes for it. The invoice amount is checked before it is returned, so a
 /// wrong server cannot make the user pay more than chosen.
 pub struct ZapInvoice {
-    /// Who gets the zap (the "p" tag).
+    /// Who gets the zap (the "p" tag): the address operator
+    /// (`ZapEndpoint::nostr_pubkey`) for Lightning addresses, else the
+    /// profile's key.
     pub to: PublicKey,
     pub sats: u64,
     pub comment: String,
@@ -605,6 +625,27 @@ mod test {
             classify_signer_error("rejected: invoice expired"),
             SignerPay::Declined("rejected: invoice expired".into())
         );
+    }
+
+    #[test]
+    fn zap_recipient() {
+        let endpoint = ZapEndpoint {
+            callback: "https://example.com/callback".into(),
+            min_sats: 1,
+            max_sats: 1000,
+            lnurl: "lnurl1test".into(),
+            comment_allowed: 0,
+            nostr_pubkey: Some(PublicKey::from_str("0000000000000000000000000000000000000000000000000000000000000002").unwrap()),
+        };
+        let profile = PublicKey::from_str("0000000000000000000000000000000000000000000000000000000000000001").unwrap();
+        // The address operator's key names the zap request…
+        assert_eq!(recipient(&endpoint, profile), endpoint.nostr_pubkey.unwrap());
+        // …else the profile's key.
+        let plain = ZapEndpoint {
+            nostr_pubkey: None,
+            ..endpoint.clone()
+        };
+        assert_eq!(recipient(&plain, profile), profile);
     }
 
     #[test]
