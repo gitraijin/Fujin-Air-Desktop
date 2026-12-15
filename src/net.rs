@@ -161,6 +161,18 @@ fn builder() -> ClientBuilder {
     }
 }
 
+/// A short-lived client outside the two app clients (zap payments, NWC):
+/// no subscriptions stay behind, the Tor settings apply.
+pub fn fresh_pool() -> Client {
+    builder().build()
+}
+
+/// The logged-in signer (a local key, or a signer app over NIP-46);
+/// None = read-only (npub).
+pub fn signer_opt() -> Option<Signer> {
+    net().keys.read().unwrap().clone().map(|(s, _)| s)
+}
+
 /// Whether something answers at the Tor SOCKS address.
 pub async fn tor_reachable(addr: std::net::SocketAddr) -> bool {
     tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await.is_ok_and(|r| r.is_ok())

@@ -1397,6 +1397,11 @@ impl App {
         if let Some(ln) = meta.and_then(|m| m.lud16.clone()).filter(|w| !w.is_empty()) {
             info = info.push(text(format!("⚡ {ln}")).size(13).color(style::muted()));
         }
+        // A zap needs a lightning address (or LNURL) and an account that can sign.
+        let has_zap = meta.is_some_and(|m| m.lud16.as_deref().is_some_and(|w| !w.trim().is_empty()) || m.lud06.as_deref().is_some_and(|w| !w.trim().is_empty()));
+        if has_zap && self.can_sign() {
+            info = info.push(button(text(format!("⚡ {}", tr("Zap", "Zap"))).size(13)).padding([6, 12]).style(style::ghost_box).on_press(Message::Zap(pk)));
+        }
         col = col.push(container(info).padding([0, 24]));
         col = col.push(container(iced::widget::rule::horizontal(1)).padding([4, 24]));
         let mut notes = Column::new().spacing(10).padding([0, 24]).max_width(760);

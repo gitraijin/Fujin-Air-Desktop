@@ -15,6 +15,7 @@ media = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.22"
+bech32 = "0.12"
 chrono = "0.4.45"
 cpal = { version = "0.18", optional = true }
 futures = "0.3"
@@ -33,7 +34,7 @@ ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # The alloc feature enables faster-hex/alloc, which compiles heapless 0.8
 # (RUSTSEC-2026-0574..0582, fixed in 0.9.4) out of the build.
-nostr = { version = "0.45.10", features = ["nip04", "nip44", "nip59", "alloc"] }
+nostr = { version = "0.45.10", features = ["nip04", "nip44", "nip47", "nip59", "alloc"] }
 nostr-connect = "0.45"
 nostr-sdk = "0.45"
 notify-rust = "4.19.0"

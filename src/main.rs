@@ -10,6 +10,7 @@ mod compose;
 mod console;
 mod inline_video;
 mod addons;
+mod zap;
 mod update;
 mod discover;
 mod draft;
@@ -422,6 +423,9 @@ enum Overlay {
     IncomingCall,
     /// Marking a part of the window (snipping tool).
     Snip,
+    /// A zap (NIP-57): the recipient's lightning address, the amount and the
+    /// invoice's payment (signer app, NWC, wallet app).
+    Zap(ZapForm),
 }
 
 /// What a right click was on.
@@ -478,6 +482,24 @@ enum ScrollSpot {
     Feed(feed::Tab),
     Profile(PublicKey),
     Chat,
+}
+
+/// The zap dialog (a profile's lightning address): amount, comment, status.
+#[derive(Debug, Clone)]
+struct ZapForm {
+    /// Who gets the zap.
+    to: PublicKey,
+    /// The recipient's display name (dialog title).
+    name: String,
+    /// The recipient's lightning address and LNURL (the endpoint source).
+    lud16: Option<String>,
+    lud06: Option<String>,
+    /// The amount in sats, as typed (empty = not set yet).
+    amount: String,
+    comment: String,
+    busy: bool,
+    /// (paid / ok, what happened): shown instead of the "Zap" button.
+    status: Option<(bool, String)>,
 }
 
 /// Switches on the "Tray & start" settings page.
@@ -821,6 +843,14 @@ enum Message {
     /// Save a picture or GIF as a file (asks where).
     SavePicture(String),
     PictureSaved(Result<Option<String>, String>),
+    /// Opens the zap dialog for a profile with a lightning address.
+    Zap(PublicKey),
+    ZapAmount(String),
+    ZapComment(String),
+    ZapSubmit,
+    ZapDone(Result<zap::PayOutcome, String>),
+    /// The NWC string of the zap payment (Settings > Account).
+    ZapNwc(String),
 }
 
 impl App {
@@ -2851,6 +2881,115 @@ impl App {
                 };
                 self.toast = Some((msg, std::time::Instant::now()));
             }
+            Message::Zap(pk) => {
+                let found = self.profiles.get(&pk).map(|m| {
+                    (
+                        m.lud16.clone().filter(|w| !w.trim().is_empty()),
+                        m.lud06.clone().filter(|w| !w.trim().is_empty()),
+                    )
+                });
+                let Some((lud16, lud06)) = found else { return Task::none() };
+                self.overlay = Some(Overlay::Zap(ZapForm {
+                    to: pk,
+                    name: self.name(&pk),
+                    lud16,
+                    lud06,
+                    amount: "21".into(),
+                    comment: String::new(),
+                    busy: false,
+                    status: None,
+                }));
+            }
+            Message::ZapAmount(s) => {
+                if let Some(Overlay::Zap(f)) = &mut self.overlay {
+                    f.amount = s;
+                    f.status = None;
+                }
+            }
+            Message::ZapComment(s) => {
+                if let Some(Overlay::Zap(f)) = &mut self.overlay {
+                    f.comment = s;
+                    f.status = None;
+                }
+            }
+            Message::ZapSubmit => {
+                let Some(Overlay::Zap(form)) = &mut self.overlay else { return Task::none() };
+                if form.busy {
+                    return Task::none();
+                }
+                let sats = match form.amount.trim().parse::<u64>() {
+                    Ok(s) if s > 0 => s,
+                    _ => {
+                        form.status = Some((false, tr("Enter the amount in sats.", "Betrag in Sats eingeben.").into()));
+                        return Task::none();
+                    }
+                };
+                // Everything the task needs (the form's fields, the account's
+                // state) gathered before the form's borrow ends.
+                let signer = net::signer_opt();
+                let Some(signer) = signer else {
+                    form.busy = false;
+                    form.status = Some((false, tr("Read-only account: cannot send zaps.", "Nur-Lesen-Konto: kann keine Zaps senden.").into()));
+                    return Task::none();
+                };
+                let (to, comment, name, lud16, lud06) = (form.to, form.comment.trim().to_string(), form.name.clone(), form.lud16.clone(), form.lud06.clone());
+                form.busy = true;
+                form.status = None;
+                let me = self.me();
+                // The 9735 receipt goes to the account's own relays, at most
+                // six (the recipient's server announces them in the request).
+                let mut relays: Vec<String> = self.read_relays.iter().chain(self.write_relays.iter()).cloned().collect();
+                relays.dedup();
+                if relays.is_empty() {
+                    relays = net::bootstrap();
+                }
+                let nwc = self.settings.zap_nwc.clone();
+                let mut meta = Metadata { name: Some(name), ..Default::default() };
+                meta.lud16 = lud16;
+                meta.lud06 = lud06;
+                return Task::perform(
+                    async move {
+                        let Some(me) = me else { return Err(tr("Read-only account: cannot send zaps.", "Nur-Lesen-Konto: kann keine Zaps senden.").into()) };
+                        let endpoint = zap::zap_endpoint(&meta).await?;
+                        let inv = zap::ZapInvoice { to, sats, comment, relays, signer: signer.clone(), me, endpoint };
+                        let invoice = zap::zap_invoice(&inv).await?;
+                        Ok(zap::pay(Some(&signer), &nwc, &invoice, sats * 1000).await)
+                    },
+                    Message::ZapDone,
+                );
+            }
+            Message::ZapDone(res) => {
+                let Some(Overlay::Zap(form)) = &mut self.overlay else { return Task::none() };
+                form.busy = false;
+                let Ok(outcome) = res else {
+                    form.status = Some((false, res.unwrap_err()));
+                    return Task::none();
+                };
+                match outcome {
+                    zap::PayOutcome::Paid(via) => {
+                        form.status = Some((
+                            true,
+                            if via == "signer" {
+                                tr("Paid by your signer app's wallet.", "Von der Wallet deiner Signer-App bezahlt.").into()
+                            } else {
+                                tr("Paid through the wallet connection.", "Über die Wallet-Verbindung bezahlt.").into()
+                            },
+                        ));
+                    }
+                    zap::PayOutcome::External(invoice) => {
+                        form.status = Some((
+                            true,
+                            tr("Invoice opened in your wallet app. Pay it there.", "Rechnung wurde in deiner Wallet-App geöffnet. Bezahl sie dort.").into(),
+                        ));
+                        open_scheme(&format!("lightning:{invoice}"));
+                    }
+                    zap::PayOutcome::Stopped(msg) => form.status = Some((false, msg)),
+                }
+            }
+            Message::ZapNwc(s) => {
+                self.settings.zap_nwc = s;
+                store::save_settings(&self.settings);
+            }
             Message::Key(code, mods, down) => {
                 use iced::keyboard::key::{Code, Physical};
                 let v = &self.settings.voice;
@@ -4316,6 +4455,7 @@ impl App {
                     Overlay::Shortcuts => self.view_shortcuts(),
                     Overlay::IncomingCall => self.view_incoming(),
                     Overlay::Snip => return anim::appear(self.view_snip(), self.anim_overlay, anim::Kind::Pop),
+                    Overlay::Zap(form) => self.view_zap(form),
                 };
                 // Dimmed backdrop; a click on it closes the card.
                 let backdrop = mouse_area(container(space()).width(Length::Fill).height(Length::Fill).style(style::backdrop)).on_press(Message::CloseOverlay);
@@ -5370,6 +5510,88 @@ impl App {
             col = col.push(button(line).width(Length::Fill).padding([4, 8]).style(style::row(i == 0)).on_press(Message::Suggest(s)));
         }
         container(col).padding(6).style(style::card).into()
+    }
+
+    /// The zap dialog: the amount (with quick presets) and the comment of a
+    /// zap to a profile's lightning address.
+    fn view_zap<'a>(&'a self, form: &'a ZapForm) -> Element<'a, Message> {
+        let label = |l: &'a str| -> Element<'a, Message> { text(l).size(11).font(style::MANROPE_BOLD).color(style::muted()).into() };
+        let head = row![
+            column![
+                text(format!("⚡ {} {}", tr("Zap", "Zap"), if form.name.is_empty() { "…".to_string() } else { form.name.clone() })).font(style::MANROPE_BOLD).size(20),
+                form.lud16.clone().map(|ln| text(format!("⚡ {ln}")).size(12).color(style::muted()))
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            button(text("✕").size(14)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let presets = [1u64, 5, 21, 100, 500]
+            .into_iter()
+            .map(|s| {
+                let active = form.amount == s.to_string();
+                button(text(s.to_string()).size(12))
+                    .padding([4, 10])
+                    .style(style::tab(active))
+                    .on_press(Message::ZapAmount(s.to_string()))
+                    .into()
+            })
+            .collect::<Vec<Element<'a, Message>>>();
+        let send_label = if form.busy {
+            tr("Zapping…", "Zap läuft …").to_string()
+        } else {
+            match form.amount.trim().parse::<u64>() {
+                Ok(s) if s > 0 => format!("⚡ {} {} {}", tr("Zap", "Zap"), s, tr("sats", "Sats")),
+                _ => format!("⚡ {}", tr("Zap", "Zap")),
+            }
+        };
+        let done = form.status.is_some();
+        let buttons = row![
+            button(text(tr("Cancel", "Abbrechen")).size(13)).padding([8, 14]).style(style::ghost).on_press(Message::CloseOverlay),
+            space().width(Length::Fill),
+            button(text(send_label).size(13).font(style::MANROPE_BOLD))
+                .padding([8, 18])
+                .style(style::pill)
+                .on_press_maybe((!form.busy && !done).then_some(Message::ZapSubmit)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let status: Option<Element<'a, Message>> = form.status.as_ref().map(|(ok, msg)| {
+            container(text(msg.clone()).size(13).color(if *ok { style::good() } else { style::danger() }).wrapping(text::Wrapping::Word))
+                .padding(10)
+                .width(Length::Fill)
+                .style(style::card)
+                .into()
+        });
+        let col = column![
+            head,
+            label(tr("Amount (sats)", "Betrag (Sats)")),
+            row(presets).spacing(4).width(Length::Fill),
+            text_input(tr("Amount in sats", "Betrag in Sats"), &form.amount)
+                .padding(10)
+                .style(style::input)
+                .on_input(Message::ZapAmount)
+                .on_submit(Message::ZapSubmit),
+            label(tr("Comment (optional)", "Kommentar (optional)")),
+            text_input(tr("A word for the zap", "Ein Wort zum Zap"), &form.comment)
+                .padding(10)
+                .style(style::input)
+                .on_input(Message::ZapComment),
+            status,
+            buttons,
+            settings_hint(tr(
+                "Paid by your signer app's wallet if it is connected (Kinko), else through the wallet connection set in the settings, else in your wallet app.",
+                "Bezahlt wird über die Wallet deiner Signer-App (Kinko), wenn eine verbunden ist; sonst über die Wallet-Verbindung aus den Einstellungen; sonst in deiner Wallet-App."
+            )),
+        ]
+        .spacing(10);
+        container(vscroll(col))
+            .padding(22)
+            .width(Length::Fill)
+            .max_width(480)
+            .style(style::dialog)
+            .into()
     }
 
     /// Someone's profile with what one can do with them.
@@ -6996,6 +7218,15 @@ impl App {
                 .on_press(Message::Logout),
             settings_hint(tr("Logging out removes this account and its saved key from this computer; another saved account takes over.",
                              "Abmelden entfernt dieses Konto samt gespeichertem Schlüssel von diesem Computer; ein anderes gespeichertes Konto übernimmt.")),
+            space().height(6),
+            settings_heading(tr("Zaps", "Zaps")),
+            text(tr("Nostr Wallet Connect: the zap's invoice is paid in the background through this wallet connection. A connected signer app (Kinko) pays first; this stays the fallback. Without both, the invoice opens in your wallet app.",
+                    "Nostr Wallet Connect: die Zap-Rechnung wird im Hintergrund über diese Wallet-Verbindung bezahlt. Eine verbundene Signer-App (Kinko) zahlt zuerst; das hier ist der Rückweg. Ohne beides öffnet die Rechnung deine Wallet-App."))
+                .size(13),
+            text_input("nostr+walletconnect://…", &self.settings.zap_nwc)
+                .padding(8)
+                .style(style::input)
+                .on_input(Message::ZapNwc),
         ]
         .spacing(10)
         .into()
@@ -7244,6 +7475,18 @@ pub fn open_url(raw: &str) {
         std::process::Command::new("open").arg(&url).spawn()
     } else {
         std::process::Command::new("xdg-open").arg(&url).spawn()
+    };
+}
+
+/// Opens a URI scheme in the app registered for it (zap: "lightning:";
+/// profiles: "nostr:"). Unlike `open_url`, no http(s) check.
+fn open_scheme(raw: &str) {
+    let _ = if cfg!(windows) {
+        std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", raw]).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(raw).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(raw).spawn()
     };
 }
 

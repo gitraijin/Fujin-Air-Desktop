@@ -210,6 +210,12 @@ pub struct Settings {
     /// The area open at start (Settings → Tray & start; "My circle" by default).
     #[serde(default)]
     pub start_area: StartArea,
+    /// Nostr Wallet Connect string (NIP-47) for zaps: the zap's invoice is
+    /// paid in the background through the connected wallet. The signer app
+    /// (NIP-46 `pay_invoice`) is tried first; this stays the fallback.
+    /// Empty = the invoice goes to a wallet app (lightning: link).
+    #[serde(default)]
+    pub zap_nwc: String,
 }
 
 fn default_live_chat_width() -> f32 {

@@ -2109,24 +2109,8 @@ fn zap_sats(e: &Event) -> u64 {
         .iter()
         .map(|t| t.as_slice())
         .find(|t| t.len() >= 2 && t[0] == "bolt11")
-        .and_then(|t| bolt11_sats(&t[1]))
+        .and_then(|t| crate::zap::bolt11_sats(&t[1]))
         .unwrap_or(0)
-}
-
-fn bolt11_sats(invoice: &str) -> Option<u64> {
-    let lower = invoice.to_lowercase();
-    let rest = lower.strip_prefix("lnbc").or_else(|| lower.strip_prefix("lntb"))?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let amount: u64 = digits.parse().ok()?;
-    let unit = rest.chars().nth(digits.len())?;
-    // BTC → sats: m = 1e-3, u = 1e-6, n = 1e-9, p = 1e-12.
-    Some(match unit {
-        'm' => amount * 100_000,
-        'u' => amount * 100,
-        'n' => amount / 10,
-        'p' => amount / 10_000,
-        _ => return None,
-    })
 }
 
 fn zap_sender(e: &Event) -> Option<PublicKey> {
@@ -2192,10 +2176,4 @@ mod tests {
         assert!(parse_invite("hello").is_none());
     }
 
-    #[test]
-    fn bolt11() {
-        assert_eq!(bolt11_sats("lnbc210n1p..."), Some(21));
-        assert_eq!(bolt11_sats("lnbc1u1p..."), Some(100));
-        assert_eq!(bolt11_sats("lnbc5m1p..."), Some(500_000));
-    }
 }
