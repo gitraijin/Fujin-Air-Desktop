@@ -52,8 +52,12 @@ else
   } > "$work/notes.txt"
 fi
 
+# GitHub wants a full SHA or a ref name for the target, not an abbreviated SHA.
 target=()
-[ -n "${TARGET:-}" ] && target=(--target "$TARGET")
+if [ -n "${TARGET:-}" ]; then
+  target_sha=$(git rev-parse "${TARGET}^{commit}") || { echo "TARGET is no commit of this repo: $TARGET" >&2; exit 1; }
+  target=(--target "$target_sha")
+fi
 if gh release view "$tag" >/dev/null 2>&1; then
   echo "release $tag already exists, uploading to it"
   gh release upload "$tag" "$work"/* --clobber
