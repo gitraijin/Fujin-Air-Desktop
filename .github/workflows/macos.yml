@@ -40,9 +40,10 @@ jobs:
           # Apple Silicon: Homebrew has bottles for everything.
           - os: macos-latest
             arch: arm64
-          # Intel: Homebrew is Tier 3 there and builds from source (slow the
-          # first time); the prefix is cached so later runs stay fast.
-          - os: macos-15-intel
+          # Intel: Homebrew is Tier 3 there and builds from source (slow);
+          # the 12-core larger runner makes that bearable. (Probe: if this
+          # label matches no runner, the job queues forever — revert.)
+          - os: macos-15-large
             arch: x64
     runs-on: ${{ matrix.os }}
     steps:
