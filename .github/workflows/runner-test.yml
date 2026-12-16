@@ -1,6 +1,5 @@
 name: Runner test
-on:
-  workflow_dispatch:
+on: [workflow_dispatch]
 jobs:
   probe:
     runs-on: macos-15-large
