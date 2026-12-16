@@ -95,6 +95,13 @@ Closures braucht `move`.
    Site-Build aus `src/fujin-desktop-downloads.json`; neue Plattformen erst
    in dessen `plat`-Zuordnung in `scripts/build.mjs` eintragen. Deploy der
    Webseite: `raijin-deploy`-Skill laden (vps01).
+7. **GitHub-Releases:** `scripts/publish-release.sh <ver> <datei>...` legt das
+   `v<ver>`-Release an (oder hängt an ein bestehendes an): dieselben
+   kanonisch benannten Dateien wie auf der Webseite
+   (`raijinhub-site/downloads/`), dazu eine eigene signierte `SHA256SUMS`.
+   Die macOS-Dateien aus dem CI-Lauf (Schritt 4) gehören mit hinein.
+   `TARGET=<commit>` setzt den Tag auf den Release-Commit
+   (`release: bump version to <ver>`).
 
 ## Git und Doku
 
