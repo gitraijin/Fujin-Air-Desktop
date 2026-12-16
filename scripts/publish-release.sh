@@ -35,7 +35,7 @@ case "$repo" in
   *) name="$repo"; page="" ;;
 esac
 if [ -n "${NOTES_FILE:-}" ] && [ -f "$NOTES_FILE" ]; then
-  cp "$NOTES_FILE" "$work/notes.txt"
+  cp "$NOTES_FILE" "$work/.notes.txt"
 else
   {
     echo "$name $version."
@@ -43,13 +43,13 @@ else
     echo "Packages:"
     for f in "$work"/*; do
       b=$(basename "$f")
-      case "$b" in SHA256SUMS* | notes.txt) continue ;; esac
+      case "$b" in SHA256SUMS*) continue ;; esac
       echo "- $b"
     done
     echo
     [ -n "$page" ] && echo "Download page: $page"
     echo "Integrity: SHA256SUMS.asc is the PGP signature (\"RaijinHub Releases\" key) of SHA256SUMS, which lists exactly these files."
-  } > "$work/notes.txt"
+  } > "$work/.notes.txt"
 fi
 
 # GitHub wants a full SHA or a ref name for the target, not an abbreviated SHA.
@@ -62,6 +62,6 @@ if gh release view "$tag" >/dev/null 2>&1; then
   echo "release $tag already exists, uploading to it"
   gh release upload "$tag" "$work"/* --clobber
 else
-  gh release create "$tag" "$work"/* --title "$name $version" --notes-file "$work/notes.txt" "${target[@]}"
+  gh release create "$tag" "$work"/* --title "$name $version" --notes-file "$work/.notes.txt" "${target[@]}"
 fi
 gh release view "$tag" --json tagName,assets --jq '"\(.tagName): \([.assets[].name] | join(", "))"'
