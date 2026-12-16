@@ -58,7 +58,15 @@ jobs:
           restore-keys: brew-gstreamer-x64-
 
       - name: Install GStreamer
-        run: brew install gstreamer
+        # The source builds (Intel) download from ftp.gnu.org & friends,
+        # which are flaky; brew keeps what it built, so retrying resumes
+        # instead of starting over.
+        run: |
+          for attempt in 1 2 3; do
+            brew install gstreamer && break
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep 15
+          done
 
       - uses: dtolnay/rust-toolchain@stable
         with:
