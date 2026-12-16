@@ -102,6 +102,11 @@ Closures braucht `move`.
    Die macOS-Dateien aus dem CI-Lauf (Schritt 4) gehören mit hinein.
    `TARGET=<commit>` setzt den Tag auf den Release-Commit
    (`release: bump version to <ver>`).
+8. **Homebrew-Tap:** `~/claude/homebrew-raijinhub/Casks/fujin-air.rb` auf die
+   neue Version setzen (`version` und `sha256 arm:`/`intel:` aus den
+   Release-DMGs — Anleitung im README des Tap-Repos), Commit + Push. Nutzer
+   installieren damit mit
+   `brew tap gitraijin/raijinhub && brew install --cask fujin-air`.
 
 ## Git und Doku
 
