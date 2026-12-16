@@ -31,6 +31,8 @@ env:
 
 jobs:
   macos:
+    # The Intel source builds legitimately need hours; the default 6 h is tight.
+    timeout-minutes: 480
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +69,18 @@ jobs:
             if [ "$attempt" = 3 ]; then exit 1; fi
             sleep 15
           done
+
+      # A failed run keeps its Homebrew progress: the next run restores the
+      # partial prefix (restore-keys above) and brew continues where it stopped.
+      - name: Save the partial Homebrew prefix
+        if: matrix.arch == 'x64' && failure()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /usr/local/Homebrew
+            /usr/local/Cellar
+            /usr/local/var/homebrew
+          key: brew-gstreamer-x64-v1-a${{ github.run_attempt }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
