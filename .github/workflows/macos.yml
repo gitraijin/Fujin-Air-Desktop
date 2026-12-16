@@ -31,8 +31,10 @@ env:
 
 jobs:
   macos:
-    # The Intel source builds legitimately need hours; the default 6 h is tight.
-    timeout-minutes: 480
+    # The Intel source builds (no Homebrew bottles there) legitimately need
+    # 8-14 h on the 4-core runner; a job must not be cut off mid-LLVM, and a
+    # timeout cancels the job without running the cache-save step below.
+    timeout-minutes: 1440
     strategy:
       fail-fast: false
       matrix:
@@ -40,10 +42,10 @@ jobs:
           # Apple Silicon: Homebrew has bottles for everything.
           - os: macos-latest
             arch: arm64
-          # Intel: Homebrew is Tier 3 there and builds from source (slow);
-          # the 12-core larger runner makes that bearable. (Probe: if this
-          # label matches no runner, the job queues forever — revert.)
-          - os: macos-15-large
+          # Intel: Homebrew is Tier 3 there and builds from source. The
+          # 12-core larger runner is not available to this account (a user
+          # account without the Team plan), so this stays on the 4-core one.
+          - os: macos-15-intel
             arch: x64
     runs-on: ${{ matrix.os }}
     steps:

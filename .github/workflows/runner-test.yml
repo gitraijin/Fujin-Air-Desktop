@@ -1,7 +1,0 @@
-name: Runner test
-on: [workflow_dispatch]
-jobs:
-  probe:
-    runs-on: macos-15-large
-    steps:
-      - run: echo "larger runner alive: $(uname -m), $(sysctl -n hw.ncpu) cores"
