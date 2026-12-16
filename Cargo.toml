@@ -38,7 +38,7 @@ nostr = { version = "0.45.10", features = ["nip04", "nip44", "nip47", "nip59", "
 nostr-connect = "0.45"
 nostr-sdk = "0.45"
 notify-rust = "4.19.0"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "socks", "json"] }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
