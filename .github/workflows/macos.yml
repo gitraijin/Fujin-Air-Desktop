@@ -70,17 +70,18 @@ jobs:
             sleep 15
           done
 
-      # A failed run keeps its Homebrew progress: the next run restores the
-      # partial prefix (restore-keys above) and brew continues where it stopped.
+      # A failed or timed-out run keeps its Homebrew progress: the next run
+      # restores the partial prefix (restore-keys above) and brew continues
+      # where it stopped. A timeout cancels the job, so check both.
       - name: Save the partial Homebrew prefix
-        if: matrix.arch == 'x64' && failure()
+        if: matrix.arch == 'x64' && (failure() || cancelled())
         uses: actions/cache/save@v4
         with:
           path: |
             /usr/local/Homebrew
             /usr/local/Cellar
             /usr/local/var/homebrew
-          key: brew-gstreamer-x64-v1-a${{ github.run_attempt }}
+          key: brew-gstreamer-x64-v1-a${{ github.run_attempt }}-${{ github.run_id }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
