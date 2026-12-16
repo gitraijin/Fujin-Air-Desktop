@@ -95,6 +95,16 @@ runtime is linked statically. A quick build without calls and player works on
 Linux with MinGW: `scripts/build-windows.sh`. On machines without a GPU the
 app renders in software (DX12 WARP).
 
+## macOS
+
+There is no Mac in the network, so the macOS builds run in GitHub Actions
+(`.github/workflows/macos.yml`, Apple Silicon and Intel, full features).
+`scripts/package-macos.sh <binary>` on a Mac packs the same `Fujin Air.app`
+into a .dmg and a .zip with SHA256 sums. The app is ad-hoc signed (no Apple
+certificate): on first start, right-click the app and choose Open. Like the
+Linux build, the app links the system GStreamer, so a Mac needs
+`brew install gstreamer` once — without it the app does not start.
+
 ## Testing without public relays
 
 ```sh

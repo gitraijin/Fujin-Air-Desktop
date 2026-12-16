@@ -1,0 +1,87 @@
+# Builds the macOS apps on GitHub's macOS runners:
+#   Apple Silicon (macos-latest) and Intel (macos-15-intel), both with the
+#   full default features (calls + media; GStreamer comes from Homebrew).
+# scripts/package-macos.sh packs "Fujin Air.app" into a .dmg and a .zip with
+# SHA256 sums; both land as workflow artifacts.
+# Start manually (Actions > macOS > Run workflow; TEST=<label> gives the
+# packages a test name, like the local test packages) or by pushing a v* tag.
+name: macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "TEST label for the package names (empty = release names)"
+        required: false
+        type: string
+  push:
+    tags: ['v*']
+
+# A newer run of the same ref replaces one still in progress.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon: Homebrew has bottles for everything.
+          - os: macos-latest
+            arch: arm64
+          # Intel: Homebrew is Tier 3 there and builds from source (slow the
+          # first time); the prefix is cached so later runs stay fast.
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Homebrew (Intel source builds)
+        if: matrix.arch == 'x64'
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/Homebrew
+            /usr/local/Cellar
+            /usr/local/var/homebrew
+          key: brew-gstreamer-x64-v1
+          restore-keys: brew-gstreamer-x64-
+
+      - name: Install GStreamer
+        run: brew install gstreamer
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Package
+        env:
+          TEST: ${{ inputs.test }}
+        run: scripts/package-macos.sh target/release/fujin-air-desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fujin-air-desktop-macos-${{ matrix.arch }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error

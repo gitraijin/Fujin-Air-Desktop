@@ -81,11 +81,19 @@ Closures braucht `move`.
    `scripts/build-windows-msvc.sh` (holt die .exe nach `dist/`) +
    `scripts/package-windows.sh <exe> <gst-verzeichnis>` →
    `fujin-air-desktop-<ver>-<commit>-windows-x64.zip`.
-4. Artefakte + PGP-signierte `SHA256SUMS` unter
+4. **macOS:** kein Mac im Netz – baut `.github/workflows/macos.yml` auf
+   GitHub (Apple Silicon `macos-latest` + Intel `macos-15-intel`, GStreamer
+   aus Homebrew; Intel baut beim ersten Mal aus dem Quell, danach Cache).
+   Artefakte (`.dmg`/`.zip`/`.sha256`, Test-Label wie oben via
+   `workflow_dispatch`-Eingabe `test`) nach `dist/` holen. Die App braucht
+   zur Laufzeit `brew install gstreamer` – wie Linux die Distro-Pakete.
+5. Artefakte + PGP-signierte `SHA256SUMS` unter
    `raijinhub.com/downloads/` ausliefern (Webseite: vps01).
-5. `~/claude/raijinhub-site/fujin-desktop/latest.json` aktualisieren
+6. `~/claude/raijinhub-site/fujin-desktop/latest.json` aktualisieren
    (`version`, `date`, `notes`, `downloads`, `sha256`) – das liest der
-   App-Update-Check (`src/update.rs`, einmal täglich). Deploy der
+   App-Update-Check (`src/update.rs`, einmal täglich). Die Datei erzeugt der
+   Site-Build aus `src/fujin-desktop-downloads.json`; neue Plattformen erst
+   in dessen `plat`-Zuordnung in `scripts/build.mjs` eintragen. Deploy der
    Webseite: `raijin-deploy`-Skill laden (vps01).
 
 ## Git und Doku
