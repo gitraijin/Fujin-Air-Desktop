@@ -13,6 +13,7 @@ mod addons;
 mod zap;
 mod update;
 mod discover;
+mod dm_route;
 mod draft;
 mod cursor;
 mod feed;
@@ -49,7 +50,7 @@ use nostr_sdk::prelude::*;
 use groups::{GroupMeta, GroupRef};
 use compose::{Piece, Token};
 use media::Fit;
-use net::{AccountData, Dm, DmDraft, DmState, EmojiSet, NetEvent, Outgoing, RelayInfo, Session};
+use net::{AccountData, DeliveryReport, Dm, DmDraft, DmFile, DmState, EmojiSet, Hop, NetEvent, Outgoing, RelayInfo, Session};
 
 const MARK_SVG: &[u8] = include_bytes!("../assets/images/mark.svg");
 const ICON_PNG: &[u8] = include_bytes!("../assets/images/icon.png");
@@ -119,6 +120,25 @@ use i18n::tr;
 
 /// Section, dialog, menu open, toast text, floating video, picker (see `App::scene`).
 type Scene = (Section, Option<std::mem::Discriminant<Overlay>>, bool, Option<String>, bool, Option<std::mem::Discriminant<Picker>>);
+
+/// Which envelope of a message an id is (for its route).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Envelope {
+    /// A message from the other person.
+    Incoming,
+    /// My own copy of my message.
+    MyCopy,
+    /// My message's envelope for the other person.
+    ForPeer,
+}
+
+/// A file of a private message: being fetched, on disk, or failed.
+#[derive(Debug, Clone)]
+enum FileState {
+    Loading,
+    Ready(std::path::PathBuf),
+    Failed(String),
+}
 
 #[derive(Default)]
 struct App {
@@ -257,6 +277,21 @@ struct App {
     dm_outbox: HashMap<EventId, (Outgoing, u32)>,
     /// Reactions per message: (who, emoji, custom emoji picture).
     dm_reactions: HashMap<EventId, Vec<(PublicKey, String, Option<String>)>>,
+    /// The way each message took (dm_route.rs), saved now and then.
+    routes: HashMap<EventId, dm_route::Route>,
+    routes_dirty: bool,
+    /// Relays an envelope came from before it was opened, and which message an envelope holds.
+    wrap_seen: HashMap<EventId, Vec<String>>,
+    wrap_msg: HashMap<EventId, (EventId, Envelope)>,
+    /// Messages whose route details are open / being checked.
+    route_open: HashSet<EventId>,
+    route_checking: HashSet<EventId>,
+    /// Files of private messages on this computer, by link.
+    dm_files: HashMap<String, FileState>,
+    /// "My GIFs": keywords and "share publicly" for the next own GIF.
+    gif_words: String,
+    gif_share: bool,
+    gif_adding: bool,
     /// The message the composer answers.
     dm_reply: Option<EventId>,
     dm_peer: Option<PublicKey>,
@@ -717,7 +752,21 @@ enum Message {
     DmWatched(Result<SubscriptionId, String>),
     DmComposer(iced::widget::text_editor::Action),
     SendDm,
-    DmDelivered(EventId, Box<Outgoing>, Result<(), String>),
+    DmDelivered(EventId, Box<Outgoing>, Box<DeliveryReport>, Result<(), String>),
+    RouteToggle(EventId),
+    RouteCheck(EventId),
+    RouteChecked(EventId, Vec<Hop>),
+    DmFileLoad(DmFile),
+    DmFileLoaded(String, bool, Result<std::path::PathBuf, String>),
+    DmFileSave(DmFile),
+    DmFileSaved(Result<String, String>),
+    DmFilePrepared(PublicKey, Result<(String, Vec<Tag>, DmFile), String>),
+    AddOwnGif,
+    OwnGifChosen(Option<std::path::PathBuf>),
+    OwnGifUploaded(Result<(String, Option<(u32, u32)>, String), String>),
+    GifWords(String),
+    GifShareToggle(bool),
+    GifShared(Result<(), String>),
     /// The wrap ids of a sent typing indicator (skipped when they come back).
     DmTypingSent(Result<Vec<EventId>, String>),
     RetryDm(EventId),
@@ -1212,7 +1261,7 @@ impl App {
             subs.push(iced::time::every(Duration::from_millis(120)).map(|_| Message::ImagesTick));
         }
         // Redrawing costs: tick only while something animated is on screen.
-        if self.anim_start.is_some() && self.animation_visible() {
+        if (self.anim_start.is_some() || self.section == Section::Direct) && self.animation_visible() {
             subs.push(iced::time::every(Duration::from_millis(80)).map(|_| Message::AnimTick));
         }
         Subscription::batch(subs)
@@ -1520,10 +1569,14 @@ impl App {
                         || self.reactions.get(&e.id).is_some_and(|r| r.keys().any(|g| self.reaction_emoji.get(g).is_some_and(|u| self.is_animated(u))))
                 })
             }
-            Section::Direct => self
-                .dm_peer
-                .and_then(|p| self.dms.get(&p))
-                .is_some_and(|l| l.iter().rev().take(80).any(|m| in_text(&m.text, &mut m.emoji.iter().map(|(_, u)| u.as_str())))),
+            // Big emojis move, and the arrows of a message on its way run.
+            Section::Direct => self.dm_peer.and_then(|p| self.dms.get(&p)).is_some_and(|l| {
+                l.iter().rev().take(80).any(|m| {
+                    in_text(&m.text, &mut m.emoji.iter().map(|(_, u)| u.as_str()))
+                        || m.state == DmState::Sending
+                        || (m.file.is_none() && m.emoji.is_empty() && dm_route::emoji_only(&m.text).is_some())
+                })
+            }),
             Section::Home | Section::Notifications | Section::Live | Section::Music | Section::Profile | Section::Reader | Section::Console => false,
             Section::Feed => {
                 let shown = self.feeds.get(&self.feed_tab).map(|f| f.shown.iter().take(60).collect::<Vec<_>>()).unwrap_or_default();
@@ -1590,7 +1643,71 @@ impl App {
     }
 
     /// File dialog for a picture, GIF or video to attach.
+    /// A private envelope came from `relay`: into its message's route, or kept
+    /// until the envelope is opened.
+    fn envelope_seen(&mut self, wrap: EventId, relay: String) {
+        match self.wrap_msg.get(&wrap).copied() {
+            Some((msg, kind)) => self.route_seen(msg, kind, relay),
+            None => {
+                if self.wrap_seen.len() > 20_000 {
+                    self.wrap_seen.clear();
+                }
+                let list = self.wrap_seen.entry(wrap).or_default();
+                if !list.contains(&relay) {
+                    list.push(relay);
+                }
+            }
+        }
+    }
+
+    fn route_seen(&mut self, msg: EventId, kind: Envelope, relay: String) {
+        let Some(route) = self.routes.get_mut(&msg) else { return };
+        let relay = groups::normalize_relay(&relay).unwrap_or(relay);
+        match kind {
+            Envelope::Incoming => {
+                if route.seen_on.contains(&relay) {
+                    return;
+                }
+                route.seen_on.push(relay);
+                route.seen_on.sort();
+            }
+            Envelope::MyCopy | Envelope::ForPeer => {
+                let list = if kind == Envelope::MyCopy { &mut route.to_me } else { &mut route.to_peer };
+                if list.iter().any(|h| h.relay == relay && h.present == Some(true)) {
+                    return;
+                }
+                *list = dm_route::merge(list, &[Hop { relay, present: Some(true), ..Default::default() }]);
+            }
+        }
+        self.routes_dirty = true;
+    }
+
+    /// An opened message: its envelope belongs to it from now on (also for
+    /// the relays that brought it before).
+    fn link_envelope(&mut self, wrap: EventId, dm: &Dm) {
+        let kind = if dm.from_me { Envelope::MyCopy } else { Envelope::Incoming };
+        self.wrap_msg.entry(wrap).or_insert((dm.id, kind));
+        let now = Timestamp::now().as_secs();
+        self.routes.entry(dm.id).or_insert_with(|| dm_route::Route {
+            out: dm.from_me,
+            legacy: dm.legacy,
+            wrap: (!dm.from_me).then(|| wrap.to_hex()),
+            own_wrap: dm.from_me.then(|| wrap.to_hex()),
+            // Old messages loading now: their own time, not "now".
+            at: if now.saturating_sub(dm.at.as_secs()) < 600 { now } else { dm.at.as_secs() },
+            ..Default::default()
+        });
+        let (msg, kind) = self.wrap_msg[&wrap];
+        for relay in self.wrap_seen.remove(&wrap).unwrap_or_default() {
+            self.route_seen(msg, kind, relay);
+        }
+    }
+
     fn pick_attachment(&self) -> Task<Message> {
+        if self.section == Section::Direct && !self.in_thread {
+            // Private chat: any file (PDF, …), sent encrypted.
+            return Task::perform(async { rfd::AsyncFileDialog::new().pick_file().await.map(|f| f.path().to_path_buf()) }, Message::AttachChosen);
+        }
         Task::perform(
             async {
                 rfd::AsyncFileDialog::new()
@@ -1714,7 +1831,7 @@ impl App {
     /// Keeps a built message for retries and sends it.
     fn deliver_dm(&mut self, id: EventId, out: Outgoing) -> Task<Message> {
         self.dm_outbox.entry(id).or_insert((out.clone(), 1));
-        Task::perform(net::deliver_dm(out, self.dm_relays()), move |(out, r)| Message::DmDelivered(id, Box::new(out), r))
+        Task::perform(net::deliver_dm(out, self.dm_relays()), move |(out, report, r)| Message::DmDelivered(id, Box::new(out), Box::new(report), r))
     }
 
     fn set_dm_state(&mut self, id: EventId, state: DmState) {
@@ -2182,6 +2299,7 @@ impl App {
                 self.set_mutes(data.mutes);
                 // Read markers; groups seen for the first time start as read.
                 if let Some(me) = self.me() {
+                    self.routes = dm_route::load(&me);
                     let markers = store::load_read(&me.to_hex());
                     self.read = markers.iter().filter_map(|(code, t)| groups::parse_group_code(code).map(|g| (g, *t))).collect();
                     self.dm_read = markers
@@ -2649,6 +2767,12 @@ impl App {
                 }
             }
             Message::ProfilesTick => {
+                if self.routes_dirty
+                    && let Some(me) = self.me()
+                {
+                    self.routes_dirty = false;
+                    dm_route::save(&me, &self.routes);
+                }
                 // A partner's typing indicator is only a hint: it fades of itself.
                 if let Some((_, until)) = self.dm_peer_typing
                     && std::time::Instant::now() >= until
@@ -3258,6 +3382,13 @@ impl App {
                     }
                     return Task::none();
                 }
+                if let Some(w) = dm.wrap {
+                    if dm.react_to.is_some() {
+                        self.wrap_seen.remove(&w);
+                    } else {
+                        self.link_envelope(w, &dm);
+                    }
+                }
                 if let Some(target) = dm.react_to {
                     if self.dm_seen.insert(dm.id) {
                         let author = if dm.from_me { self.me().unwrap_or(dm.peer) } else { dm.peer };
@@ -3302,9 +3433,130 @@ impl App {
                 for (_, url) in &dm.emoji {
                     self.want_image(Fit::Emoji, url);
                 }
+                // Pictures load by themselves (bigger files on a click).
+                let load = dm.file.clone().filter(|f| f.is_image() && f.size.unwrap_or(0) <= 8 * 1024 * 1024 && !self.dm_files.contains_key(&f.url));
                 let list = self.dms.entry(dm.peer).or_default();
                 let at = list.partition_point(|m| m.at <= dm.at);
                 list.insert(at, dm);
+                if let Some(f) = load {
+                    return self.update(Message::DmFileLoad(f));
+                }
+            }
+            Message::RouteToggle(id) => {
+                if !self.route_open.remove(&id) {
+                    self.route_open.insert(id);
+                }
+            }
+            Message::RouteCheck(id) => {
+                let Some(route) = self.routes.get(&id) else { return Task::none() };
+                let Some(wrap) = route.wrap.as_deref().and_then(|h| EventId::from_hex(h).ok()) else { return Task::none() };
+                let mut relays: Vec<String> = route.to_peer.iter().map(|h| h.relay.clone()).chain(route.peer_inbox.iter().cloned()).collect();
+                relays.sort();
+                relays.dedup();
+                self.route_checking.insert(id);
+                return Task::perform(net::check_delivery(wrap, relays), move |hops| Message::RouteChecked(id, hops));
+            }
+            Message::RouteChecked(id, hops) => {
+                self.route_checking.remove(&id);
+                if let Some(route) = self.routes.get_mut(&id) {
+                    route.to_peer = dm_route::merge(&route.to_peer, &hops);
+                    route.checked_at = Some(Timestamp::now().as_secs());
+                    self.routes_dirty = true;
+                }
+            }
+            Message::DmFileLoad(file) => {
+                if matches!(self.dm_files.get(&file.url), Some(FileState::Loading | FileState::Ready(_))) {
+                    return Task::none();
+                }
+                let url = file.url.clone();
+                self.dm_files.insert(url.clone(), FileState::Loading);
+                return Task::perform(net::open_dm_file(file), move |r| Message::DmFileLoaded(url, false, r));
+            }
+            Message::DmFileLoaded(url, open, res) => match res {
+                Ok(path) => {
+                    if open {
+                        open_path(&path);
+                    }
+                    self.dm_files.insert(url, FileState::Ready(path));
+                }
+                Err(e) => {
+                    self.dm_files.insert(url, FileState::Failed(e));
+                }
+            },
+            Message::DmFileSave(file) => {
+                let name = file.name.clone().unwrap_or_else(|| "file".into());
+                return Task::perform(
+                    async move {
+                        let src = net::open_dm_file(file).await?;
+                        let Some(dst) = rfd::AsyncFileDialog::new().set_file_name(&name).save_file().await else { return Err(String::new()) };
+                        let dst = dst.path().to_path_buf();
+                        tokio::fs::copy(&src, &dst).await.map_err(|e| e.to_string())?;
+                        Ok(dst.display().to_string())
+                    },
+                    Message::DmFileSaved,
+                );
+            }
+            Message::DmFileSaved(res) => match res {
+                Ok(path) => self.notice = Some(format!("{} {path}", tr("Saved:", "Gespeichert:"))),
+                Err(e) if e.is_empty() => {}
+                Err(e) => self.dm_error = Some(e),
+            },
+            Message::DmFilePrepared(peer, res) => {
+                self.attaching = false;
+                self.notice = None;
+                match res {
+                    Ok((content, tags, file)) => match net::build_dm(peer, DmDraft::File { content, tags, file: file.clone() }) {
+                        Ok((dm, out)) => {
+                            self.dm_error = None;
+                            let id = dm.id;
+                            let task = self.deliver_dm(id, out);
+                            let _ = self.update(Message::DmOpened(Ok(dm)));
+                            return task;
+                        }
+                        Err(e) => self.dm_error = Some(format!("{}: {e}", tr("Not sent", "Nicht gesendet"))),
+                    },
+                    Err(e) => self.dm_error = Some(format!("{}: {e}", tr("Not sent", "Nicht gesendet"))),
+                }
+            }
+            Message::AddOwnGif => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new().add_filter("GIF", &["gif"]).pick_file().await.map(|f| f.path().to_path_buf())
+                    },
+                    Message::OwnGifChosen,
+                );
+            }
+            Message::OwnGifChosen(path) => {
+                let Some(path) = path else { return Task::none() };
+                if self.gif_words.trim().is_empty() {
+                    self.gif_words = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").replace(['-', '_'], " ");
+                }
+                self.gif_adding = true;
+                return Task::perform(net::upload_gif(self.blossom(), path), Message::OwnGifUploaded);
+            }
+            Message::OwnGifUploaded(res) => {
+                self.gif_adding = false;
+                match res {
+                    Ok((url, dim, x)) => {
+                        self.settings.gifs.retain(|u| *u != url);
+                        self.settings.gifs.insert(0, url.clone());
+                        store::save_settings(&self.settings);
+                        self.want_image(Fit::Thumb, &url);
+                        let words = std::mem::take(&mut self.gif_words);
+                        if self.gif_share && self.can_sign() {
+                            return Task::perform(net::share_gif(url, dim, Some(x), words), Message::GifShared);
+                        }
+                    }
+                    Err(e) => self.notice = Some(e),
+                }
+            }
+            Message::GifWords(s) => self.gif_words = s,
+            Message::GifShareToggle(on) => self.gif_share = on,
+            Message::GifShared(res) => {
+                self.notice = Some(match res {
+                    Ok(()) => tr("GIF shared on Nostr: others find it in their GIF search.", "GIF auf Nostr geteilt: andere finden es in ihrer GIF-Suche.").into(),
+                    Err(e) => format!("{}: {e}", tr("Not shared", "Nicht geteilt")),
+                });
             }
             Message::DmComposer(a) => {
                 let edit = a.is_edit();
@@ -3354,10 +3606,22 @@ impl App {
                     Err(e) => self.dm_error = Some(format!("{}: {e}", tr("Not sent", "Nicht gesendet"))),
                 }
             }
-            Message::DmDelivered(id, out, res) => {
+            Message::DmDelivered(id, out, report, res) => {
                 // My own wraps come back from my inbox: nothing to open there
                 // (with a signer app each one would be two requests to the phone).
                 self.dm_wraps.extend(out.wrap_ids());
+                // The route: each relay's answer (reactions have no line of their own).
+                let is_message = self.dms.values().any(|l| l.iter().any(|m| m.id == id));
+                if is_message {
+                    for (w, kind) in [(report.wrap_id, Envelope::ForPeer), (report.own_wrap_id, Envelope::MyCopy)] {
+                        if let Some(w) = w {
+                            self.wrap_msg.insert(w, (id, kind));
+                        }
+                    }
+                    let route = self.routes.entry(id).or_insert_with(|| dm_route::Route { out: true, at: Timestamp::now().as_secs(), ..Default::default() });
+                    route.apply_report(&report);
+                    self.routes_dirty = true;
+                }
                 // Keep the sealed wraps: a retry sends the same events.
                 if let Some(entry) = self.dm_outbox.get_mut(&id) {
                     entry.0 = *out;
@@ -3381,7 +3645,7 @@ impl App {
                             if let Some(entry) = self.dm_outbox.get_mut(&id) {
                                 entry.1 += 1;
                             }
-                            return Task::perform(again, move |(out, r)| Message::DmDelivered(id, Box::new(out), r));
+                            return Task::perform(again, move |(out, report, r)| Message::DmDelivered(id, Box::new(out), Box::new(report), r));
                         }
                         DmState::Failed(e)
                     }
@@ -3765,9 +4029,8 @@ impl App {
                 });
             }
             Message::AnimTick => {
-                if let Some(start) = self.anim_start {
-                    self.anim_ms = start.elapsed().as_millis() as u64;
-                }
+                let start = *self.anim_start.get_or_insert_with(std::time::Instant::now);
+                self.anim_ms = start.elapsed().as_millis() as u64;
             }
             Message::ViewPicture(url) => {
                 self.want_image(Fit::Full, &url);
@@ -3790,6 +4053,14 @@ impl App {
             }
             Message::AttachChosen(path) => {
                 let Some(path) = path else { return Task::none() };
+                // In a private chat the file goes encrypted, as its own message (kind 15).
+                if self.section == Section::Direct && !self.in_thread
+                    && let Some(peer) = self.dm_peer
+                {
+                    self.attaching = true;
+                    self.notice = Some(tr("Encrypting and uploading…", "Verschlüsselt und lädt hoch …").into());
+                    return Task::perform(net::prepare_dm_file(self.blossom(), path), move |r| Message::DmFilePrepared(peer, r));
+                }
                 self.attaching = true;
                 self.notice = Some(tr("Uploading…", "Lädt hoch …").into());
                 return Task::perform(net::upload_file(self.blossom(), path), Message::Attached);
@@ -3822,7 +4093,7 @@ impl App {
             Message::GifQuery(q) => self.gif_query = q,
             Message::SearchGifs => {
                 let q = self.gif_query.trim().to_string();
-                if q.is_empty() || self.gif_searching {
+                if self.gif_searching {
                     return Task::none();
                 }
                 self.gif_searching = true;
@@ -4064,6 +4335,7 @@ impl App {
             _ => {}
         }
         match event {
+            NetEvent::Seen { relay, id } => self.envelope_seen(id, relay),
             NetEvent::Event { event, .. } if event.kind.as_u16() == calls::SIGNAL_KIND => {
                 if self.can_sign() && self.dm_wraps.insert(event.id) && Some(event.pubkey) != self.me() {
                     return Task::perform(net::open_call_signal(*event), |r| Message::Call(call_ui::CallMsg::SignalIn(r)));
@@ -5411,6 +5683,26 @@ impl App {
             match self.picker_tab {
                 PickerTab::Emoji => {}
                 PickerTab::MyGifs => {
+                    // Your own GIF file: uploaded without your account, optionally shared publicly (kind 1063).
+                    let mut add = row![
+                        button(text(if self.gif_adding { tr("Uploading…", "Lädt hoch …") } else { tr("＋ Add a GIF file", "＋ GIF-Datei hinzufügen") }).size(12))
+                            .padding([4, 10])
+                            .style(style::ghost_box)
+                            .on_press_maybe((!self.gif_adding).then_some(Message::AddOwnGif)),
+                        text_input(tr("Keywords (optional)", "Stichwörter (optional)"), &self.gif_words).on_input(Message::GifWords).size(12).padding(5).style(style::input).width(180),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    if self.can_sign() {
+                        add = add.push(
+                            iced::widget::checkbox(self.gif_share)
+                                .label(tr("also share publicly (kind 1063)", "auch öffentlich teilen (kind 1063)"))
+                                .on_toggle(Message::GifShareToggle)
+                                .size(14)
+                                .text_size(12),
+                        );
+                    }
+                    col = col.push(add.wrap());
                     if self.settings.gifs.is_empty() {
                         col = col.push(
                             text(tr("No GIFs yet. GIFs you upload land here, and any GIF can be added from its big view (click on it).",
@@ -5439,8 +5731,8 @@ impl App {
                     }
                     let hits: Vec<(String, String)> = self.gif_results.iter().map(|h| (h.url.clone(), h.thumb.clone().unwrap_or_else(|| h.url.clone()))).collect();
                     col = col.push(self.gif_grid(hits));
-                    col = col.push(text(tr("Searches go to nostr.wine and relay.ditto.pub (GIF file events, NIP-94); no GIF company is asked.",
-                                           "Suchwörter gehen an nostr.wine und relay.ditto.pub (GIF-Datei-Ereignisse, NIP-94); keine GIF-Firma wird gefragt."))
+                    col = col.push(text(tr("GIFs come from Nostr (file events, NIP-94) via relay.ditto.pub, primal and nos.lol; only ditto sees the search words, no GIF company is asked. Enter on an empty field shows the newest.",
+                                           "GIFs kommen aus Nostr (Datei-Ereignisse, NIP-94) über relay.ditto.pub, primal und nos.lol; nur ditto sieht die Suchwörter, keine GIF-Firma wird gefragt. Enter im leeren Feld zeigt die neuesten."))
                         .size(11)
                         .color(style::muted()));
                     return container(vscroll(col.padding(iced::Padding { right: 12.0, ..iced::Padding::ZERO })).height(Length::Shrink))
@@ -6536,6 +6828,242 @@ impl App {
     }
 
     /// One conversation.
+    /// The short line of a message's route: me ››› relay ››› them, with ticks;
+    /// a click opens the details. The arrows run while it is on its way.
+    fn view_route_line(&self, m: &Dm, peer: PublicKey) -> Element<'_, Message> {
+        let route = self.routes.get(&m.id);
+        let ticks = route.and_then(|r| r.ticks());
+        let sending = m.state == DmState::Sending || ticks == Some(dm_route::Ticks::Sending);
+        let ok = iced::Color::from_rgb8(0x3d, 0xd6, 0x8c);
+        let color = match (&m.state, ticks) {
+            (DmState::Failed(_), _) | (_, Some(dm_route::Ticks::Failed)) => style::danger(),
+            (_, Some(dm_route::Ticks::Delivered)) => ok,
+            _ if m.from_me => style::look().accent,
+            _ => style::muted(),
+        };
+        let relays: Vec<&str> = route.map(|r| r.shown_relays()).unwrap_or_default();
+        let middle = match relays.first() {
+            Some(first) if relays.len() > 1 => format!("{} +{}", dm_route::host(first), relays.len() - 1),
+            Some(first) => dm_route::host(first).to_string(),
+            None if m.legacy => "NIP-04".into(),
+            None if sending => tr("on its way", "unterwegs").into(),
+            None => tr("route unknown", "Weg unbekannt").into(),
+        };
+        // Three chevrons; while sending a light runs through them.
+        let step = (self.anim_ms / 140) % 3;
+        let arrows = |c: iced::Color| -> Element<'_, Message> {
+            let mut r = row![].spacing(0);
+            for i in 0..3u64 {
+                let lit = !sending || i == step;
+                let col = if lit { c } else { iced::Color { a: 0.3, ..c } };
+                r = r.push(text("›").size(13).font(style::MANROPE_BOLD).color(col));
+            }
+            r.into()
+        };
+        let me_label = tr("You", "Du");
+        let (left, right) = if m.from_me { (me_label.to_string(), self.name(&peer)) } else { (self.name(&peer), me_label.to_string()) };
+        let tick: Element<'_, Message> = match (&m.state, ticks) {
+            (DmState::Failed(_), _) | (_, Some(dm_route::Ticks::Failed)) => text("!").size(12).font(style::MANROPE_BOLD).color(style::danger()).into(),
+            (_, Some(dm_route::Ticks::Delivered)) => text("✓✓").size(12).color(ok).into(),
+            (_, Some(dm_route::Ticks::Sent)) => text("✓").size(12).color(style::muted()).into(),
+            _ if sending && m.from_me => text("◷").size(12).color(style::muted()).into(),
+            _ => Column::new().into(),
+        };
+        let open = self.route_open.contains(&m.id);
+        let line = row![
+            text("🔒").size(10),
+            text(left).size(11).color(style::muted()),
+            arrows(color),
+            text(middle).size(11).font(iced::Font::MONOSPACE).color(color),
+            arrows(color),
+            text(right).size(11).color(style::muted()),
+            tick,
+            text(if open { "▴" } else { "▾" }).size(10).color(style::muted()),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        button(line).padding([1, 4]).style(style::ghost).on_press(Message::RouteToggle(m.id)).into()
+    }
+
+    /// The opened route: each relay's answer, their inbox, my copy, a check.
+    fn view_route_details(&self, m: &Dm, peer: PublicKey) -> Element<'_, Message> {
+        let ok = iced::Color::from_rgb8(0x3d, 0xd6, 0x8c);
+        let mut col = Column::new().spacing(3);
+        col = col.push(text(tr("Route of this message", "Weg dieser Nachricht")).size(12).font(style::MANROPE_BOLD));
+        col = col.push(
+            text(if m.legacy {
+                tr("Old encryption (NIP-04): relays can see who writes to whom.", "Alte Verschlüsselung (NIP-04): Relays sehen, wer wem schreibt.")
+            } else {
+                tr("End-to-end encrypted (NIP-17): sealed and gift-wrapped (NIP-59, NIP-44). Relays see a random sender key, not who wrote it.",
+                   "Ende-zu-Ende verschlüsselt (NIP-17): versiegelt und als Geschenk verpackt (NIP-59, NIP-44). Relays sehen einen zufälligen Absender-Schlüssel, nicht wer geschrieben hat.")
+            })
+            .size(11)
+            .color(style::muted()),
+        );
+        let time = |secs: u64| chrono::DateTime::from_timestamp(secs as i64, 0).map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string()).unwrap_or_default();
+        let hop_row = |h: &Hop, inbox: bool| -> Element<'_, Message> {
+            let (mark, label, c) = if h.present == Some(true) {
+                ("✓✓", tr("is there (checked)", "liegt bereit (geprüft)").to_string(), ok)
+            } else if h.ok == Some(true) {
+                ("✓", match h.ms { Some(ms) => format!("{} {ms} ms", tr("accepted in", "angenommen in")), None => tr("accepted", "angenommen").into() }, ok)
+            } else if h.ok == Some(false) {
+                ("✗", h.error.clone().unwrap_or_else(|| tr("refused", "abgelehnt").into()), style::danger())
+            } else if h.present == Some(false) {
+                ("?", tr("not found on this relay", "auf diesem Relay nicht gefunden").into(), style::danger())
+            } else if let Some(e) = &h.error {
+                ("·", e.clone(), style::muted())
+            } else {
+                ("…", tr("waiting for an answer…", "wartet auf Antwort …").into(), style::look().accent)
+            };
+            let mut name = row![text(dm_route::host(&h.relay).to_string()).size(12).font(iced::Font::MONOSPACE)].spacing(6).align_y(Alignment::Center);
+            if inbox {
+                name = name.push(text(tr("inbox", "Postfach")).size(10).color(style::look().accent));
+            }
+            row![
+                container(text(mark).size(12).font(style::MANROPE_BOLD).color(c)).width(22),
+                column![name, text(label).size(11).color(c)].spacing(0),
+            ]
+            .spacing(6)
+            .into()
+        };
+        match self.routes.get(&m.id) {
+            None => col = col.push(text(tr("This message arrived before Fujin Air recorded routes.", "Diese Nachricht kam an, bevor Fujin Air Wege aufgezeichnet hat.")).size(11).color(style::muted())),
+            Some(r) if r.out => {
+                let who = self.name(&peer);
+                col = col.push(
+                    text(if r.from_10050 {
+                        format!("{} {who} ({}):", tr("To the message inbox of", "In das Nachrichten-Postfach von"), tr("relay list, kind 10050", "Relay-Liste, kind 10050"))
+                    } else {
+                        format!("{who} {}", tr("has no message inbox (kind 10050), so it went to general relays:", "hat kein Nachrichten-Postfach (kind 10050), deshalb ging sie an allgemeine Relays:"))
+                    })
+                    .size(11)
+                    .font(style::MANROPE_BOLD)
+                    .color(style::muted()),
+                );
+                for h in &r.to_peer {
+                    col = col.push(hop_row(h, r.from_10050 && r.peer_inbox.contains(&h.relay)));
+                }
+                if !r.to_me.is_empty() {
+                    let n = r.to_me.iter().filter(|h| h.ok == Some(true) || h.present == Some(true)).count();
+                    col = col.push(text(format!("{} {n} / {}", tr("Your own copy (for your other devices):", "Deine eigene Kopie (für deine anderen Geräte):"), r.to_me.len())).size(11).font(style::MANROPE_BOLD).color(style::muted()));
+                    for h in &r.to_me {
+                        col = col.push(hop_row(h, false));
+                    }
+                }
+                let mut info = format!("{} {}", tr("sent", "gesendet"), time(r.at));
+                if let Some(c) = r.checked_at {
+                    info.push_str(&format!(" · {} {}", tr("last checked", "zuletzt geprüft"), time(c)));
+                }
+                col = col.push(text(info).size(10).font(iced::Font::MONOSPACE).color(style::muted()));
+                let mut actions = row![].spacing(8);
+                if r.wrap.is_some() {
+                    let busy = self.route_checking.contains(&m.id);
+                    actions = actions.push(
+                        button(text(if busy { tr("Checking…", "Prüft …") } else { tr("Check delivery", "Zustellung prüfen") }).size(12))
+                            .padding([3, 10])
+                            .style(style::ghost_box)
+                            .on_press_maybe((!busy).then_some(Message::RouteCheck(m.id))),
+                    );
+                }
+                if matches!(m.state, DmState::Failed(_)) && self.dm_outbox.contains_key(&m.id) {
+                    actions = actions.push(button(text(tr("Send again", "Erneut senden")).size(12).color(style::danger())).padding([3, 10]).style(style::ghost_box).on_press(Message::RetryDm(m.id)));
+                }
+                col = col.push(actions);
+                col = col.push(
+                    text(format!(
+                        "{} {who}{}",
+                        tr("Nostr has no read receipts: ✓ means a relay took it, ✓✓ that one of the inbox relays of", "Nostr kennt keine Lesebestätigung: ✓ heißt, ein Relay hat sie angenommen, ✓✓, dass eines der Postfach-Relays von"),
+                        tr(" has it. Whether it was read, nobody can tell.", " sie hat. Ob sie gelesen wurde, kann niemand sagen.")
+                    ))
+                    .size(10)
+                    .color(style::muted()),
+                );
+            }
+            Some(r) => {
+                col = col.push(text(format!("{} {} {}", tr("Came in through", "Kam über"), r.seen_on.len(), tr("relay(s):", "Relay(s):"))).size(11).font(style::MANROPE_BOLD).color(style::muted()));
+                for relay in &r.seen_on {
+                    col = col.push(row![container(text("↓").size(12).color(ok)).width(22), text(dm_route::host(relay).to_string()).size(12).font(iced::Font::MONOSPACE)].spacing(6));
+                }
+                col = col.push(text(format!("{} {}", tr("first seen", "zuerst gesehen"), time(r.at))).size(10).font(iced::Font::MONOSPACE).color(style::muted()));
+            }
+        }
+        if let Some(w) = self.routes.get(&m.id).and_then(|r| r.wrap.clone().or(r.own_wrap.clone())) {
+            col = col.push(text(format!("{} {}…", tr("envelope", "Umschlag"), &w[..16.min(w.len())])).size(10).font(iced::Font::MONOSPACE).color(style::muted()));
+        }
+        container(col).padding(10).max_width(560).style(style::card).into()
+    }
+
+    /// A file of a private message: the picture itself, or a card to open or save it.
+    fn view_dm_file<'a>(&'a self, f: &'a DmFile) -> Element<'a, Message> {
+        let state = self.dm_files.get(&f.url);
+        let size = f.size.map(|b| if b < 1024 * 1024 { format!("{} KB", b / 1024) } else { format!("{:.1} MB", b as f64 / 1048576.0) }).unwrap_or_default();
+        if f.is_image() {
+            return match state {
+                Some(FileState::Ready(path)) => {
+                    let (w, h) = f.dim.unwrap_or((400, 300));
+                    let width = (w as f32).min(360.0);
+                    let height = width * h.max(1) as f32 / w.max(1) as f32;
+                    let pic = iced::widget::image(iced::widget::image::Handle::from_path(path)).width(width).height(height.min(420.0));
+                    let mut stack = iced::widget::stack![pic];
+                    stack = stack.push(container(text("🔒").size(11)).padding(4));
+                    mouse_area(stack).on_press(Message::DmFileLoaded(f.url.clone(), true, Ok(path.clone()))).interaction(iced::mouse::Interaction::Pointer).into()
+                }
+                Some(FileState::Loading) => text(format!("🔒 {} …", tr("loading and decrypting", "lädt und entschlüsselt"))).size(13).color(style::muted()).into(),
+                Some(FileState::Failed(e)) => row![
+                    text(format!("{} {e}", tr("Could not open:", "Öffnen fehlgeschlagen:"))).size(12).color(style::danger()),
+                    button(text(tr("Try again", "Erneut")).size(12)).padding([2, 8]).style(style::ghost_box).on_press(Message::DmFileLoad(f.clone())),
+                ]
+                .spacing(8)
+                .into(),
+                None => button(text(format!("🖼️ {} · {size}", tr("Show picture", "Bild anzeigen"))).size(13)).padding([4, 10]).style(style::ghost_box).on_press(Message::DmFileLoad(f.clone())).into(),
+            };
+        }
+        let mut info = column![
+            text(f.label()).size(14).font(style::MANROPE_BOLD),
+            text([f.mime.as_str(), size.as_str(), "🔒"].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ")).size(11).color(style::muted()),
+        ]
+        .spacing(2);
+        if let Some(FileState::Failed(e)) = state {
+            info = info.push(text(format!("{} {e}", tr("Could not open:", "Öffnen fehlgeschlagen:"))).size(11).color(style::danger()));
+        }
+        let busy = matches!(state, Some(FileState::Loading));
+        let open = match state {
+            Some(FileState::Ready(path)) => Message::DmFileLoaded(f.url.clone(), true, Ok(path.clone())),
+            _ => Message::DmFileLoad(f.clone()),
+        };
+        info = info.push(
+            row![
+                button(text(if busy { tr("Loading…", "Lädt …") } else { tr("Open", "Öffnen") }).size(12)).padding([3, 10]).style(style::ghost_box).on_press_maybe((!busy).then_some(open)),
+                button(text(tr("Save as…", "Speichern unter …")).size(12)).padding([3, 10]).style(style::ghost_box).on_press(Message::DmFileSave(f.clone())),
+            ]
+            .spacing(8),
+        );
+        container(row![text(match f.mime.as_str() { "application/pdf" => "📄", m if m.starts_with("video/") => "🎬", m if m.starts_with("audio/") => "🎵", _ => "📎" }).size(30), info].spacing(10).align_y(Alignment::Center))
+            .padding(10)
+            .max_width(420)
+            .style(style::card)
+            .into()
+    }
+
+    /// A message of only emojis: large, each moving its own way.
+    fn view_jumbo(&self, emojis: Vec<String>) -> Element<'_, Message> {
+        let base = match emojis.len() { 1 => 52.0, 2 => 44.0, _ => 38.0 };
+        let mut r = row![].spacing(4);
+        for (i, e) in emojis.into_iter().enumerate() {
+            let motion = dm_route::motion_of(&e);
+            let (grow, dx, dy) = dm_route::pose(motion, self.anim_ms, i as u64 * 180);
+            let pad_left = (12.0 + dx).max(0.0);
+            let pad_top = (24.0 - dy).max(0.0);
+            r = r.push(
+                container(text(e).size(base + grow).shaping(iced::widget::text::Shaping::Advanced))
+                    .padding(iced::Padding { top: pad_top, left: pad_left, right: 0.0, bottom: 0.0 })
+                    .width(base * 1.6 + 30.0)
+                    .height(base * 1.4 + 40.0),
+            );
+        }
+        r.into()
+    }
+
     fn view_dm_chat(&self) -> Element<'_, Message> {
         let Some(peer) = self.dm_peer else {
             return container(
@@ -6606,7 +7134,8 @@ impl App {
                 }
                 body = body.push(head);
             } else if hovered && self.can_sign() && !m.legacy {
-                floating = Some(container(tools).padding(2).style(style::card).into());
+                // On the right: on the left it would cover the route line.
+                floating = Some(container(container(tools).padding(2).style(style::card)).width(Length::Fill).align_x(Alignment::End).into());
             }
             if let Some(target) = m.reply_to {
                 let quoted = list
@@ -6619,8 +7148,19 @@ impl App {
                     .unwrap_or_else(|| format!("↪ {}", tr("earlier message", "frühere Nachricht")));
                 body = body.push(text(quoted).size(13).color(style::muted()));
             }
-            let emoji: Vec<(&str, &str)> = m.emoji.iter().map(|(c, u)| (c.as_str(), u.as_str())).collect();
-            body = body.push(self.body_with_pictures(&m.text, &emoji));
+            body = body.push(self.view_route_line(m, peer));
+            if self.route_open.contains(&m.id) {
+                body = body.push(self.view_route_details(m, peer));
+            }
+            let jumbo = if m.file.is_none() && m.emoji.is_empty() && !m.legacy { dm_route::emoji_only(&m.text) } else { None };
+            if let Some(f) = &m.file {
+                body = body.push(self.view_dm_file(f));
+            } else if let Some(list) = jumbo {
+                body = body.push(self.view_jumbo(list));
+            } else {
+                let emoji: Vec<(&str, &str)> = m.emoji.iter().map(|(c, u)| (c.as_str(), u.as_str())).collect();
+                body = body.push(self.body_with_pictures(&m.text, &emoji));
+            }
             if let Some(t) = self.translation_block(m.id) {
                 body = body.push(t);
             }
@@ -7479,6 +8019,17 @@ pub fn open_url(raw: &str) {
         std::process::Command::new("open").arg(&url).spawn()
     } else {
         std::process::Command::new("xdg-open").arg(&url).spawn()
+    };
+}
+
+/// Opens a file on this computer with the app registered for its type.
+fn open_path(path: &std::path::Path) {
+    let _ = if cfg!(windows) {
+        std::process::Command::new("explorer").arg(path).spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(path).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(path).spawn()
     };
 }
 

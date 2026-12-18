@@ -273,6 +273,9 @@ pub enum NetEvent {
     Eose { sub: SubscriptionId },
     /// A relay ended a subscription, often "auth-required: …" or "restricted: …".
     Closed { sub: SubscriptionId, reason: String },
+    /// A private envelope (gift wrap or NIP-04) came from this relay; also
+    /// the copies the pool drops as duplicates (for a message's route).
+    Seen { relay: String, id: EventId },
 }
 
 /// One stream for both clients.
@@ -283,7 +286,11 @@ pub fn events() -> impl Stream<Item = NetEvent> {
             let relay = groups::normalize_relay(relay_url.as_str()).unwrap_or_else(|| relay_url.to_string());
             Some(NetEvent::Event { relay, sub: subscription_id, event })
         }
-        ClientNotification::Message { message, .. } => match *message {
+        ClientNotification::Message { message, relay_url } => match *message {
+            RelayMessage::Event { event, .. } if is_dm_kind(event.kind) => {
+                let relay = groups::normalize_relay(relay_url.as_str()).unwrap_or_else(|| relay_url.to_string());
+                Some(NetEvent::Seen { relay, id: event.id })
+            }
             RelayMessage::EndOfStoredEvents(sub) => Some(NetEvent::Eose { sub: sub.into_owned() }),
             RelayMessage::Closed { subscription_id, message } => {
                 Some(NetEvent::Closed { sub: subscription_id.into_owned(), reason: message.into_owned() })
@@ -905,6 +912,8 @@ pub async fn publish_raw(builder: EventBuilder) -> Result<(Event, Vec<String>), 
 
 /// Where pictures go unless the user picks another server (as in the phone app).
 pub const BLOSSOM: &str = "https://blossom.primal.net";
+/// Fallbacks when the chosen server refuses an upload (as in the phone app).
+pub const BLOSSOM_SERVERS: [&str; 4] = ["https://blossom.primal.net", "https://nostr.download", "https://blossom.band", "https://cdn.nostrcheck.me"];
 const MAX_UPLOAD: u64 = 50 * 1024 * 1024;
 
 /// Uploads a file and returns its URL. The server checks a signed kind 24242
@@ -978,6 +987,20 @@ pub fn mime_of(name: &str) -> &'static str {
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
+        "avif" => "image/avif",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "txt" | "md" => "text/plain",
+        "json" => "application/json",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
         _ => "application/octet-stream",
     }
 }
@@ -1023,6 +1046,75 @@ pub struct Dm {
     /// A typing indicator (kind 10003), not a message: never goes into the list.
     pub typing: bool,
     pub state: DmState,
+    /// The envelope it came in (gift wrap or kind 4): for its route.
+    pub wrap: Option<EventId>,
+    /// A file (kind 15): link, key and what it is; `text` then names it.
+    pub file: Option<DmFile>,
+}
+
+/// The file of a kind-15 message (NIP-17): encrypted with AES-256-GCM, the
+/// key and nonce travel inside the (itself encrypted) message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmFile {
+    pub url: String,
+    pub mime: String,
+    pub key: Option<String>,
+    pub nonce: Option<String>,
+    pub x: Option<String>,
+    pub ox: Option<String>,
+    pub size: Option<u64>,
+    pub dim: Option<(u32, u32)>,
+    pub name: Option<String>,
+}
+
+impl DmFile {
+    pub fn from_tags(content: &str, tags: &Tags) -> Option<DmFile> {
+        let url = content.trim();
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
+            return None;
+        }
+        let alg = first_tag(tags, "encryption-algorithm");
+        let dim = first_tag(tags, "dim").and_then(|d| {
+            let (w, h) = d.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        });
+        Some(DmFile {
+            url: url.to_string(),
+            mime: first_tag(tags, "file-type").unwrap_or_else(|| "application/octet-stream".into()),
+            key: if alg.as_deref().is_some_and(|a| a != "aes-gcm") { None } else { first_tag(tags, "decryption-key") },
+            nonce: first_tag(tags, "decryption-nonce"),
+            x: first_tag(tags, "x"),
+            ox: first_tag(tags, "ox"),
+            size: first_tag(tags, "size").and_then(|s| s.parse().ok()),
+            dim,
+            name: first_tag(tags, "name").or_else(|| first_tag(tags, "alt")),
+        })
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+
+    /// One line for lists and notifications.
+    pub fn label(&self) -> String {
+        let icon = if self.mime == "image/gif" {
+            "🎞️ GIF"
+        } else if self.is_image() {
+            "🖼️"
+        } else if self.mime.starts_with("video/") {
+            "🎬"
+        } else if self.mime.starts_with("audio/") {
+            "🎵"
+        } else if self.mime == "application/pdf" {
+            "📄 PDF"
+        } else {
+            "📎"
+        };
+        match &self.name {
+            Some(n) => format!("{icon} {n}"),
+            None => icon.to_string(),
+        }
+    }
 }
 
 pub fn is_dm_kind(kind: Kind) -> bool {
@@ -1097,6 +1189,8 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
             react_to: None,
             typing: false,
             state: DmState::Sent,
+            wrap: Some(event.id),
+            file: None,
         });
     }
     let gift = UnwrappedGift::from_gift_wrap_async(signer, event).await.map_err(|e| e.to_string())?;
@@ -1121,6 +1215,8 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
             react_to: None,
             typing: true,
             state: DmState::Sent,
+            wrap: Some(event.id),
+            file: None,
         });
     }
     if !matches!(kind, 14 | 15 | 7) {
@@ -1146,11 +1242,10 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
         .collect();
     let e_tag = first_tag(&rumor.tags, "e").and_then(|h| EventId::from_hex(&h).ok());
     let mut text = rumor.content.clone();
-    // A file (kind 15): the content is its link. Most apps encrypt the file
-    // itself (AES-GCM); those cannot be shown yet, so say what it is.
-    if kind == 15 && first_tag(&rumor.tags, "decryption-key").is_some() {
-        let mime = first_tag(&rumor.tags, "file-type").unwrap_or_else(|| "file".into());
-        text = format!("📎 {mime} ({})", crate::tr("encrypted, cannot be shown yet", "verschlüsselt, noch nicht anzeigbar"));
+    // A file (kind 15): the content is its link, the tags say how to open it.
+    let file = if kind == 15 { DmFile::from_tags(&rumor.content, &rumor.tags) } else { None };
+    if let Some(f) = &file {
+        text = f.label();
     }
     if kind == 7 && text.is_empty() {
         text = "💜".into();
@@ -1167,6 +1262,8 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
         react_to: if kind == 7 { Some(e_tag.ok_or("reaction without target")?) } else { None },
         typing: false,
         state: DmState::Sent,
+        wrap: Some(event.id),
+        file,
     })
 }
 
@@ -1174,12 +1271,18 @@ async fn open_dm_with<S: AsyncNip44 + AsyncNip04>(signer: &S, me: PublicKey, eve
 /// and on the relays the person writes to (kind 10002). Without an inbox,
 /// their read relays (NIP-65) are the next best place. Remembered 10 minutes.
 async fn inbox_of(pubkey: PublicKey) -> Vec<String> {
-    static CACHE: OnceLock<tokio::sync::Mutex<std::collections::HashMap<PublicKey, (Vec<String>, std::time::Instant)>>> = OnceLock::new();
+    inbox_info(pubkey).await.0
+}
+
+/// Like `inbox_of`, and whether the relays are their real inbox (kind 10050)
+/// rather than a fallback.
+async fn inbox_info(pubkey: PublicKey) -> (Vec<String>, bool) {
+    static CACHE: OnceLock<tokio::sync::Mutex<std::collections::HashMap<PublicKey, (Vec<String>, bool, std::time::Instant)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    if let Some((relays, at)) = cache.lock().await.get(&pubkey)
+    if let Some((relays, real, at)) = cache.lock().await.get(&pubkey)
         && at.elapsed() < Duration::from_secs(600)
     {
-        return relays.clone();
+        return (relays.clone(), *real);
     }
     let general = &net().general;
     let relays: Vec<String> = bootstrap();
@@ -1187,6 +1290,7 @@ async fn inbox_of(pubkey: PublicKey) -> Vec<String> {
     let filter = Filter::new().author(pubkey).kinds([Kind::Custom(DM_INBOX), Kind::RelayList]);
     let mut found = fetch(general, &relays, filter.clone()).await;
     let mut inbox = newest(&found, Kind::Custom(DM_INBOX)).map(inbox_relays).unwrap_or_default();
+    let mut real = !inbox.is_empty();
     if inbox.is_empty() {
         let writes: Vec<String> = newest(&found, Kind::RelayList)
             .map(|e| relay_list(e, "write"))
@@ -1199,15 +1303,16 @@ async fn inbox_of(pubkey: PublicKey) -> Vec<String> {
             ensure(general, &writes).await;
             found.extend(fetch(general, &writes, filter).await);
             inbox = newest(&found, Kind::Custom(DM_INBOX)).map(inbox_relays).unwrap_or_default();
+            real = !inbox.is_empty();
         }
     }
     if inbox.is_empty() {
         inbox = newest(&found, Kind::RelayList).map(|e| relay_list(e, "read")).unwrap_or_default().into_iter().take(4).collect();
     }
     if !inbox.is_empty() {
-        cache.lock().await.insert(pubkey, (inbox.clone(), std::time::Instant::now()));
+        cache.lock().await.insert(pubkey, (inbox.clone(), real, std::time::Instant::now()));
     }
-    inbox
+    (inbox, real)
 }
 
 /// A message ready to go: the inner message, and once sealed one gift wrap
@@ -1231,6 +1336,8 @@ impl Outgoing {
 pub enum DmDraft {
     Text { text: String, emoji: Vec<(String, String)>, reply_to: Option<EventId> },
     Reaction { target: EventId, glyph: String, emoji_url: Option<String> },
+    /// A prepared file (see `prepare_dm_file`): kind 15.
+    File { content: String, tags: Vec<Tag>, file: DmFile },
 }
 
 /// Builds a message (kind 14) or reaction (kind 7, NIP-25 inside NIP-17).
@@ -1245,7 +1352,7 @@ pub fn build_dm(peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), Strin
                 b = b.tag(Tag::custom("e", [target.to_hex()]));
             }
             b = b.tags(emoji.iter().map(|(c, u)| Tag::custom("emoji", [c.clone(), u.clone()])));
-            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text, at: Timestamp::now(), legacy: false, emoji, reply_to, react_to: None, typing: false, state: DmState::Sending };
+            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text, at: Timestamp::now(), legacy: false, emoji, reply_to, react_to: None, typing: false, state: DmState::Sending, wrap: None, file: None };
             (b, dm)
         }
         DmDraft::Reaction { target, glyph, emoji_url } => {
@@ -1256,7 +1363,12 @@ pub fn build_dm(peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), Strin
                 b = b.tag(Tag::custom("emoji", [code.clone(), url.clone()]));
                 emoji.push((code, url));
             }
-            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text: glyph, at: Timestamp::now(), legacy: false, emoji, reply_to: None, react_to: Some(target), typing: false, state: DmState::Sending };
+            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text: glyph, at: Timestamp::now(), legacy: false, emoji, reply_to: None, react_to: Some(target), typing: false, state: DmState::Sending, wrap: None, file: None };
+            (b, dm)
+        }
+        DmDraft::File { content, tags, file } => {
+            let b = EventBuilder::new(Kind::Custom(15), content).tag(p).tags(tags);
+            let dm = Dm { id: EventId::from_byte_array([0; 32]), peer, from_me: true, text: file.label(), at: Timestamp::now(), legacy: false, emoji: Vec::new(), reply_to: None, react_to: None, typing: false, state: DmState::Sending, wrap: None, file: Some(file) };
             (b, dm)
         }
     };
@@ -1267,16 +1379,59 @@ pub fn build_dm(peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), Strin
     Ok((dm, Outgoing { peer, rumor, wraps: None }))
 }
 
+/// One relay's answer to an upload: accepted or the reason it refused, and
+/// how long it took.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Hop {
+    pub relay: String,
+    /// None while no answer came.
+    pub ok: Option<bool>,
+    pub error: Option<String>,
+    pub ms: Option<u64>,
+    /// A later check: the envelope is (not) on this relay; None = could not tell.
+    pub present: Option<bool>,
+}
+
+/// How a sent message went out: their inbox (or the fallback relays), the
+/// answer of each relay for their envelope and for my own copy.
+#[derive(Debug, Clone, Default)]
+pub struct DeliveryReport {
+    pub peer_inbox: Vec<String>,
+    pub from_10050: bool,
+    pub to_peer: Vec<Hop>,
+    pub to_me: Vec<Hop>,
+    pub wrap_id: Option<EventId>,
+    pub own_wrap_id: Option<EventId>,
+}
+
 /// Sends a built message: to the recipient's inbox (or, without one, their
 /// read relays, or the usual big relays), and my copy to my inbox. Success
 /// means at least one of their relays took it. Sending again is harmless:
-/// the wraps are the same events.
-pub async fn deliver_dm(mut out: Outgoing, my_relays: Vec<String>) -> (Outgoing, Result<(), String>) {
-    let res = deliver_inner(&mut out, my_relays).await;
-    (out, res)
+/// the wraps are the same events. Every relay is asked on its own, so the
+/// report has each one's answer and time.
+pub async fn deliver_dm(mut out: Outgoing, my_relays: Vec<String>) -> (Outgoing, DeliveryReport, Result<(), String>) {
+    let mut report = DeliveryReport::default();
+    let res = deliver_inner(&mut out, my_relays, &mut report).await;
+    (out, report, res)
 }
 
-async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>) -> Result<(), String> {
+async fn send_each(client: &Client, relays: &[String], event: &Event) -> Vec<Hop> {
+    ensure(client, relays).await;
+    let jobs = relays.iter().map(|r| async move {
+        let started = std::time::Instant::now();
+        let res = client.send_event(event).to([r.as_str()]).await;
+        let ms = Some(started.elapsed().as_millis() as u64);
+        let relay = groups::normalize_relay(r).unwrap_or_else(|| r.clone());
+        match res {
+            Ok(out) if !out.success.is_empty() => Hop { relay, ok: Some(true), error: None, ms, present: None },
+            Ok(out) => Hop { relay, ok: Some(false), error: Some(out.failed.into_values().next().unwrap_or_else(|| "refused".into())), ms, present: None },
+            Err(e) => Hop { relay, ok: Some(false), error: Some(e.to_string()), ms, present: None },
+        }
+    });
+    futures::future::join_all(jobs).await
+}
+
+async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>, report: &mut DeliveryReport) -> Result<(), String> {
     let n = net();
     if out.wraps.is_none() {
         let (signer, me) = signer()?;
@@ -1285,19 +1440,294 @@ async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>) -> Result<(),
         out.wraps = Some((for_peer, for_me));
     }
     let (for_peer, for_me) = out.wraps.clone().expect("just made");
-    let mut theirs = inbox_of(out.peer).await;
+    report.wrap_id = Some(for_peer.id);
+    report.own_wrap_id = Some(for_me.id);
+    let (mut theirs, from_10050) = inbox_info(out.peer).await;
     if theirs.is_empty() {
         theirs = bootstrap();
     }
-    ensure(&n.dm, &theirs).await;
-    let sent = n.dm.send_event(&for_peer).to(theirs.iter().map(String::as_str)).await.map_err(|e| e.to_string())?;
-    if sent.success.is_empty() {
-        let why = sent.failed.into_values().next().unwrap_or_else(|| "no relay took the message".into());
+    report.from_10050 = from_10050;
+    report.peer_inbox = theirs.iter().map(|r| groups::normalize_relay(r).unwrap_or_else(|| r.clone())).collect();
+    // A relay that says "rate-limited" (they count per IP) is asked again after a pause.
+    let mut targets = theirs.clone();
+    for wait in [0u64, 2500, 7000] {
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        let hops = send_each(&n.dm, &targets, &for_peer).await;
+        for h in hops {
+            report.to_peer.retain(|o| o.relay != h.relay);
+            report.to_peer.push(h);
+        }
+        targets = report.to_peer.iter().filter(|h| h.ok == Some(false) && h.error.as_deref().is_some_and(|e| e.contains("rate-limited"))).map(|h| h.relay.clone()).collect();
+        if targets.is_empty() || report.to_peer.iter().any(|h| h.ok == Some(true)) {
+            break;
+        }
+    }
+    report.to_peer.sort_by(|a, b| a.relay.cmp(&b.relay));
+    if !report.to_peer.iter().any(|h| h.ok == Some(true)) {
+        let why = report.to_peer.iter().find_map(|h| h.error.clone()).unwrap_or_else(|| "no relay took the message".into());
         return Err(why);
     }
-    ensure(&n.dm, &my_relays).await;
-    let _ = n.dm.send_event(&for_me).to(my_relays.iter().map(String::as_str)).await;
+    report.to_me = send_each(&n.dm, &my_relays, &for_me).await;
+    report.to_me.sort_by(|a, b| a.relay.cmp(&b.relay));
     Ok(())
+}
+
+/// Looks on each relay whether the envelope `wrap` is there. Inbox relays
+/// often show envelopes only to their recipient (NIP-42): then "could not tell".
+pub async fn check_delivery(wrap: EventId, relays: Vec<String>) -> Vec<Hop> {
+    let n = net();
+    ensure(&n.general, &relays).await;
+    let jobs = relays.into_iter().map(|r| async move {
+        let target: std::collections::HashMap<&str, Vec<Filter>> = [(r.as_str(), vec![Filter::new().id(wrap).limit(1)])].into_iter().collect();
+        let res = n.general.fetch_events(target).timeout(Duration::from_secs(6)).await;
+        let relay = groups::normalize_relay(&r).unwrap_or_else(|| r.clone());
+        match res {
+            Ok(events) if events.iter().any(|e| e.id == wrap) => Hop { relay, present: Some(true), ..Default::default() },
+            Ok(_) => Hop { relay, present: Some(false), ..Default::default() },
+            Err(e) => Hop { relay, present: None, error: Some(e.to_string()), ..Default::default() },
+        }
+    });
+    futures::future::join_all(jobs).await
+}
+
+/// Files larger than this are not sent in a private message.
+pub const MAX_DM_FILE: u64 = 50 * 1024 * 1024;
+
+/// Uploads bytes to a Blossom server, signed by a throwaway key: the server
+/// cannot tell whose file it is. Tries the chosen server, then the others.
+async fn upload_anonymous(server: &str, bytes: Vec<u8>, mime: &str) -> Result<String, String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let mut servers = vec![server.to_string()];
+    servers.extend(BLOSSOM_SERVERS.iter().map(|s| s.to_string()).filter(|s| s != server));
+    let mut last = String::from("upload failed");
+    for s in servers.into_iter().take(4) {
+        let keys = Keys::generate();
+        let expires = Timestamp::now().as_secs() + 300;
+        let auth = match EventBuilder::new(Kind::Custom(24242), "Upload")
+            .tags([Tag::custom("t", ["upload"]), Tag::custom("x", [hash.clone()]), Tag::custom("expiration", [expires.to_string()])])
+            .finalize(&keys)
+        {
+            Ok(a) => a,
+            Err(e) => return Err(e.to_string()),
+        };
+        let header = format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(auth.as_json()));
+        let res = crate::media::http()
+            .put(format!("{}/upload", s.trim_end_matches('/')))
+            .header("Authorization", header)
+            .header("Content-Type", mime)
+            .header("X-SHA-256", &hash)
+            .timeout(Duration::from_secs(180))
+            .body(bytes.clone())
+            .send()
+            .await;
+        let response = match res {
+            Ok(r) => r,
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        let status = response.status();
+        let body = response.bytes().await.unwrap_or_default();
+        if !status.is_success() {
+            last = format!("HTTP {status}: {}", String::from_utf8_lossy(&body).chars().take(120).collect::<String>());
+            continue;
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        match doc.get("url").and_then(|u| u.as_str()) {
+            Some(url) => return Ok(url.to_string()),
+            None => last = "server sent no URL".into(),
+        }
+    }
+    Err(last)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+/// Reads a picture's size (for the dim tag), if the image crate knows the format.
+fn image_dim(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+/// A file for a private message, like other messengers do it: encrypted on
+/// this computer (AES-256-GCM, a fresh key per file), uploaded anonymously,
+/// and only the message carries the link, key and nonce.
+pub async fn prepare_dm_file(server: String, path: std::path::PathBuf) -> Result<(String, Vec<Tag>, DmFile), String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use sha2::{Digest, Sha256};
+    let size = tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?.len();
+    if size > MAX_DM_FILE {
+        return Err(format!("file too large ({} MB, at most 50)", size / 1024 / 1024));
+    }
+    let plain = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
+    let mime = mime_of(&name).to_string();
+    let dim = if mime.starts_with("image/") { image_dim(&plain) } else { None };
+    let (cipher_bytes, key, nonce, ox) = tokio::task::spawn_blocking(move || {
+        let key: [u8; 32] = rand_bytes();
+        let nonce: [u8; 12] = rand_bytes();
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+        let out = cipher.encrypt(aes_gcm::Nonce::from_slice(&nonce), plain.as_slice()).map_err(|e| e.to_string())?;
+        let ox = hex(&Sha256::digest(&plain));
+        Ok::<_, String>((out, key, nonce, ox))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let x = hex(&Sha256::digest(&cipher_bytes));
+    let url = upload_anonymous(&server, cipher_bytes, "application/octet-stream").await?;
+    let file = DmFile {
+        url: url.clone(),
+        mime: mime.clone(),
+        key: Some(hex(&key)),
+        nonce: Some(hex(&nonce)),
+        x: Some(x.clone()),
+        ox: Some(ox.clone()),
+        size: Some(size),
+        dim,
+        name: Some(name.chars().take(120).collect()),
+    };
+    let mut tags = vec![
+        Tag::custom("file-type", [mime]),
+        Tag::custom("encryption-algorithm", ["aes-gcm"]),
+        Tag::custom("decryption-key", [hex(&key)]),
+        Tag::custom("decryption-nonce", [hex(&nonce)]),
+        Tag::custom("x", [x]),
+        Tag::custom("ox", [ox]),
+        Tag::custom("size", [size.to_string()]),
+        Tag::custom("name", [file.name.clone().unwrap_or_default()]),
+    ];
+    if let Some((w, h)) = dim {
+        tags.push(Tag::custom("dim", [format!("{w}x{h}")]));
+    }
+    Ok((url, tags, file))
+}
+
+fn rand_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    // Keys::generate draws from the OS RNG; its secret bytes are random.
+    let mut filled = 0;
+    while filled < N {
+        let k = Keys::generate();
+        let b = k.secret_key().to_secret_bytes();
+        let take = (N - filled).min(b.len());
+        out[filled..filled + take].copy_from_slice(&b[..take]);
+        filled += take;
+    }
+    out
+}
+
+/// The file of a message on this computer: downloaded and decrypted once into
+/// the cache folder. Returns its path.
+pub async fn open_dm_file(file: DmFile) -> Result<std::path::PathBuf, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use sha2::{Digest, Sha256};
+    let dirs = directories::ProjectDirs::from("com", "raijin", "fujin-air").ok_or("no cache folder")?;
+    let dir = dirs.cache_dir().join("dm-files");
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+    let id = file.ox.clone().or(file.x.clone()).unwrap_or_else(|| hex(&Sha256::digest(file.url.as_bytes())));
+    let ext = file
+        .name
+        .as_deref()
+        .and_then(|n| n.rsplit_once('.').map(|(_, e)| e.to_lowercase()))
+        .filter(|e| e.len() <= 6 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| ext_of(&file.mime).to_string());
+    let path = dir.join(format!("{}.{ext}", &id[..id.len().min(32)]));
+    if tokio::fs::metadata(&path).await.is_ok_and(|m| m.len() > 0) {
+        return Ok(path);
+    }
+    let response = crate::media::http().get(&file.url).timeout(Duration::from_secs(180)).send().await.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let blob = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    if let Some(x) = &file.x
+        && hex(&Sha256::digest(&blob)) != x.to_lowercase()
+    {
+        return Err("the file was changed on the server".into());
+    }
+    let plain = match (file.key.as_deref().and_then(unhex), file.nonce.as_deref().and_then(unhex)) {
+        (Some(key), Some(nonce)) if key.len() == 32 && nonce.len() == 12 => tokio::task::spawn_blocking(move || {
+            let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+            cipher.decrypt(aes_gcm::Nonce::from_slice(&nonce), blob.as_slice()).map_err(|_| "could not decrypt the file".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??,
+        _ => blob,
+    };
+    if let Some(ox) = &file.ox
+        && hex(&Sha256::digest(&plain)) != ox.to_lowercase()
+    {
+        return Err("the file does not match its checksum".into());
+    }
+    tokio::fs::write(&path, &plain).await.map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn ext_of(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "text/plain" => "txt",
+        _ => "bin",
+    }
+}
+
+/// Uploads a GIF file of my own (not encrypted: it is meant to be sent and
+/// kept), signed by a throwaway key. Returns the link, size and hash.
+pub async fn upload_gif(server: String, path: std::path::PathBuf) -> Result<(String, Option<(u32, u32)>, String), String> {
+    use sha2::{Digest, Sha256};
+    let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+    if !bytes.starts_with(b"GIF8") {
+        return Err(crate::tr("not a GIF file", "keine GIF-Datei").into());
+    }
+    if bytes.len() > 15 * 1024 * 1024 {
+        return Err(crate::tr("GIF too large (at most 15 MB)", "GIF zu groß (höchstens 15 MB)").into());
+    }
+    let dim = (bytes.len() >= 10).then(|| (u32::from(bytes[6]) | u32::from(bytes[7]) << 8, u32::from(bytes[8]) | u32::from(bytes[9]) << 8));
+    let x = hex(&Sha256::digest(&bytes));
+    let url = upload_anonymous(&server, bytes, "image/gif").await?;
+    Ok((url, dim, x))
+}
+
+/// Shares a GIF publicly: a GIF file event (kind 1063, NIP-94), so others
+/// find it in their GIF search.
+pub async fn share_gif(url: String, dim: Option<(u32, u32)>, x: Option<String>, words: String) -> Result<(), String> {
+    let mut tags = vec![Tag::custom("url", [url]), Tag::custom("m", ["image/gif"])];
+    if let Some(x) = x {
+        tags.push(Tag::custom("x", [x]));
+    }
+    if let Some((w, h)) = dim {
+        tags.push(Tag::custom("dim", [format!("{w}x{h}")]));
+    }
+    let words = words.trim().to_string();
+    if !words.is_empty() {
+        tags.push(Tag::custom("alt", [words.clone()]));
+        for w in words.to_lowercase().split(|c: char| c.is_whitespace() || c == ',').filter(|w| !w.is_empty()).take(10) {
+            tags.push(Tag::custom("t", [w.to_string()]));
+        }
+    }
+    publish_general(EventBuilder::new(Kind::Custom(1063), words).tags(tags)).await.map(|_| ())
 }
 
 /// Sends a typing indicator for `peer`: an ephemeral kind 10003, gift-wrapped
@@ -1371,8 +1801,11 @@ pub async fn fetch_general(filters: Vec<Filter>, relays: Vec<String>) -> Vec<Eve
 /* GIF search: file events (kind 1063, NIP-94) on search relays        */
 /* ------------------------------------------------------------------ */
 
-/// Relays that answer NIP-50 searches for GIF file events (checked 2026-12-02).
-pub const GIF_SEARCH_RELAYS: [&str; 2] = ["wss://nostr.wine", "wss://relay.ditto.pub"];
+/// GIF file events (kind 1063, NIP-94): relay.ditto.pub answers NIP-50
+/// searches for them (nostr.wine, nos.today and nostr.band gave nothing when
+/// checked 2026-12-18); the newest GIF events come from a few big relays.
+pub const GIF_SEARCH_RELAYS: [&str; 1] = ["wss://relay.ditto.pub"];
+const GIF_POOL_RELAYS: [&str; 3] = ["wss://relay.primal.net", "wss://nos.lol", "wss://relay.ditto.pub"];
 
 #[derive(Debug, Clone)]
 pub struct GifHit {
@@ -1381,16 +1814,27 @@ pub struct GifHit {
     pub thumb: Option<String>,
 }
 
-/// GIFs for a search word. No API key, no GIF company: only the two search
-/// relays see the words.
-pub async fn search_gifs(query: String) -> Result<Vec<GifHit>, String> {
-    let general = &net().general;
-    let relays: Vec<String> = GIF_SEARCH_RELAYS.iter().map(|s| s.to_string()).collect();
-    ensure(general, &relays).await;
-    let m = SingleLetterTag::from_char('m').expect("m is a single letter");
-    let filter = Filter::new().kind(Kind::Custom(1063)).search(query).custom_tag(m, "image/gif").limit(40);
-    let events = fetch(general, &relays, filter).await;
-    let mut out: Vec<GifHit> = Vec::new();
+fn is_gif_event(e: &Event) -> bool {
+    e.tags.iter().map(|t| t.as_slice()).any(|t| {
+        (t.first().is_some_and(|n| n == "m") && t.get(1).is_some_and(|v| v == "image/gif"))
+            || (t.first().is_some_and(|n| n == "url") && t.get(1).is_some_and(|v| v.split('?').next().unwrap_or("").to_lowercase().ends_with(".gif")))
+    })
+}
+
+fn gif_words(e: &Event) -> String {
+    let mut w = e.content.to_lowercase();
+    for t in e.tags.iter().map(|t| t.as_slice()) {
+        if t.first().is_some_and(|n| ["alt", "summary", "t", "title"].contains(&n.as_str())) {
+            if let Some(v) = t.get(1) {
+                w.push(' ');
+                w.push_str(&v.to_lowercase());
+            }
+        }
+    }
+    w
+}
+
+fn gif_hits(events: impl IntoIterator<Item = Event>, out: &mut Vec<GifHit>) {
     for e in events {
         let tag = |name: &str| e.tags.iter().map(|t| t.as_slice()).find(|t| t.first().is_some_and(|n| n == name)).and_then(|t| t.get(1).cloned());
         let Some(url) = tag("url").filter(|u| crate::media::usable(u)) else { continue };
@@ -1399,6 +1843,36 @@ pub async fn search_gifs(query: String) -> Result<Vec<GifHit>, String> {
         }
         out.push(GifHit { url, thumb: tag("thumb").filter(|u| crate::media::usable(u)) });
     }
+}
+
+/// GIFs for a search word (empty: the newest). No API key, no GIF company:
+/// only relay.ditto.pub sees the words. At most 30.
+pub async fn search_gifs(query: String) -> Result<Vec<GifHit>, String> {
+    let general = &net().general;
+    let q = query.trim().to_lowercase();
+    let pool: Vec<String> = GIF_POOL_RELAYS.iter().map(|s| s.to_string()).collect();
+    ensure(general, &pool).await;
+    let m = SingleLetterTag::from_char('m').expect("m is a single letter");
+    let recent = async {
+        let mut list: Vec<Event> = fetch(general, &pool, Filter::new().kind(Kind::Custom(1063)).custom_tag(m, "image/gif").limit(300)).await.into_iter().filter(is_gif_event).collect();
+        list.sort_by_key(|e| std::cmp::Reverse(e.created_at));
+        list
+    };
+    let mut out: Vec<GifHit> = Vec::new();
+    if q.is_empty() {
+        gif_hits(recent.await, &mut out);
+    } else {
+        let search: Vec<String> = GIF_SEARCH_RELAYS.iter().map(|s| s.to_string()).collect();
+        let found = async { fetch(general, &search, Filter::new().kind(Kind::Custom(1063)).search(q.clone()).limit(60)).await };
+        let (found, recent) = futures::join!(found, recent);
+        gif_hits(found.into_iter().filter(is_gif_event), &mut out);
+        let words: Vec<&str> = q.split_whitespace().collect();
+        gif_hits(recent.into_iter().filter(|e| {
+            let w = gif_words(e);
+            words.iter().all(|x| w.contains(x))
+        }), &mut out);
+    }
+    out.truncate(30);
     Ok(out)
 }
 
