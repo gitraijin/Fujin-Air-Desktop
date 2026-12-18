@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packs a macOS release: dist/fujin-air-desktop-<version>-macos-<arch>.dmg and
+# Packs a macOS release: dist/fujin-air-desktop-<version>-macos-arm64.dmg and
 # .zip, each holding "Fujin Air.app" (Info.plist, icon, ad-hoc signature) plus
 # a SHA256 sums file.
 #   scripts/package-macos.sh <binary>
@@ -11,11 +11,12 @@ bin=${1:?binary}
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # TEST=<label>: a test package with its own name (never the released file).
-case "$(uname -m)" in
-  arm64) arch=arm64 ;;
-  x86_64) arch=x64 ;;
-  *) arch=$(uname -m) ;;
-esac
+# Apple Silicon only: there is no Intel build (Homebrew has no bottles there).
+if [ "$(uname -m)" != arm64 ]; then
+  echo "package-macos.sh: Apple Silicon only, this is $(uname -m)" >&2
+  exit 1
+fi
+arch=arm64
 name=fujin-air-desktop-$version${TEST:+-$TEST}-macos-$arch
 app="Fujin Air.app"
 work=$(mktemp -d)

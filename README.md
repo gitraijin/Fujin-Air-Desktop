@@ -98,7 +98,8 @@ app renders in software (DX12 WARP).
 ## macOS
 
 There is no Mac in the network, so the macOS builds run in GitHub Actions
-(`.github/workflows/macos.yml`, Apple Silicon and Intel, full features).
+(`.github/workflows/macos.yml`, Apple Silicon only, full features). There is
+no Intel build: Homebrew has no bottles for Intel Macs since 2026.
 `scripts/package-macos.sh <binary>` on a Mac packs the same `Fujin Air.app`
 into a .dmg and a .zip with SHA256 sums. The app is ad-hoc signed (no Apple
 certificate): on first start, right-click the app and choose Open. Like the

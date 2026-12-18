@@ -1,6 +1,7 @@
-# Builds the macOS apps on GitHub's macOS runners:
-#   Apple Silicon (macos-latest) and Intel (macos-15-intel), both with the
-#   full default features (calls + media; GStreamer comes from Homebrew).
+# Builds the macOS app for Apple Silicon on GitHub's macos-latest runner, with
+# the full default features (calls + media; GStreamer comes from Homebrew).
+# There is no Intel build: Homebrew has no bottles for Intel Macs since 2026
+# (Tier 3), and GitHub drops its Intel runners in 2027.
 # scripts/package-macos.sh packs "Fujin Air.app" into a .dmg and a .zip with
 # SHA256 sums; both land as workflow artifacts.
 # Start manually (Actions > macOS > Run workflow; TEST=<label> gives the
@@ -31,60 +32,19 @@ env:
 
 jobs:
   macos:
-    # The Intel source builds (no Homebrew bottles there) legitimately need
-    # 8-14 h on the 4-core runner; a job must not be cut off mid-LLVM, and a
-    # timeout cancels the job without running the cache-save step below.
-    timeout-minutes: 1440
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Apple Silicon: Homebrew has bottles for everything.
-          - os: macos-latest
-            arch: arm64
-          # Intel: Homebrew is Tier 3 there and builds from source. The
-          # 12-core larger runner is not available to this account (a user
-          # account without the Team plan), so this stays on the 4-core one.
-          - os: macos-15-intel
-            arch: x64
-    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache Homebrew (Intel source builds)
-        if: matrix.arch == 'x64'
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/Homebrew
-            /usr/local/Cellar
-            /usr/local/var/homebrew
-          key: brew-gstreamer-x64-v1
-          restore-keys: brew-gstreamer-x64-
-
       - name: Install GStreamer
-        # The source builds (Intel) download from ftp.gnu.org & friends,
-        # which are flaky; brew keeps what it built, so retrying resumes
-        # instead of starting over.
+        # Bottles only; a flaky download gets two more tries.
         run: |
           for attempt in 1 2 3; do
             brew install gstreamer && break
             if [ "$attempt" = 3 ]; then exit 1; fi
             sleep 15
           done
-
-      # A failed or timed-out run keeps its Homebrew progress: the next run
-      # restores the partial prefix (restore-keys above) and brew continues
-      # where it stopped. A timeout cancels the job, so check both.
-      - name: Save the partial Homebrew prefix
-        if: matrix.arch == 'x64' && (failure() || cancelled())
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            /usr/local/Homebrew
-            /usr/local/Cellar
-            /usr/local/var/homebrew
-          key: brew-gstreamer-x64-v1-a${{ github.run_attempt }}-${{ github.run_id }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -105,7 +65,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: fujin-air-desktop-macos-${{ matrix.arch }}
+          name: fujin-air-desktop-macos-arm64
           path: |
             dist/*.dmg
             dist/*.zip
