@@ -333,6 +333,9 @@ pub struct VoiceSettings {
     pub push_to_talk: bool,
     /// Key for push to talk (iced key name, e.g. "F8", "Space" with Ctrl).
     pub ptt_key: String,
+    /// Calls run only through my TURN server, so the other side never learns
+    /// my IP address (off = peer to peer).
+    pub protect: bool,
     /// STUN/TURN servers for direct calls, one per line ("turn:user:pass@host:port").
     pub ice_servers: String,
 }
@@ -352,6 +355,7 @@ impl Default for VoiceSettings {
             output_volume: 1.0,
             push_to_talk: false,
             ptt_key: "F8".into(),
+            protect: false,
             ice_servers: "stun:stun.cloudflare.com:3478\nstun:stun.l.google.com:19302".into(),
         }
     }

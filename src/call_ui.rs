@@ -28,6 +28,9 @@ pub struct Incoming {
     pub offer: String,
 }
 
+/// At most this many signals are kept for a call I have not taken yet.
+const EARLY_MAX: usize = 40;
+
 #[derive(Default)]
 pub struct CallUi {
     pub status: Option<Status>,
@@ -39,6 +42,12 @@ pub struct CallUi {
     pub gate_open: bool,
     pub voice: f32,
     pub incoming: Option<Incoming>,
+    /// The call I took, until its servers are known.
+    pub answering: Option<Incoming>,
+    /// Candidates that came before the engine had the call: who, which call, the signals.
+    pub early: Option<(PublicKey, String, Vec<String>)>,
+    /// This direct call runs through a relay: they do not see my IP address.
+    pub protected: bool,
     pub mic_test: bool,
     pub devices: (Vec<String>, Vec<String>),
     pub error: Option<String>,
@@ -61,6 +70,7 @@ pub enum VoiceEdit {
     OutVolume(f32),
     PushToTalk(bool),
     PttKey(String),
+    Protect(bool),
     Ice(String),
     Reset,
 }
@@ -70,6 +80,8 @@ pub enum CallMsg {
     JoinRoom(GroupRef),
     Ticket(GroupRef, Result<(String, String), String>),
     CallPeer(PublicKey),
+    /// The relay servers for a direct call (None: peer to peer).
+    Servers(String, Result<Option<Vec<calls::Turn>>, String>),
     Accept,
     Decline,
     Hangup,
@@ -132,7 +144,7 @@ impl App {
                 self.call.target = Some(CallTarget::Direct { peer, call_id: call_id.clone() });
                 self.call.status = Some(Status::Connecting);
                 self.push_voice_settings();
-                calls::command(Command::Call { peer: peer.to_hex(), call_id });
+                return self.call_servers(call_id);
             }
             CallMsg::Accept => {
                 let Some(inc) = self.call.incoming.take() else { return Task::none() };
@@ -142,9 +154,46 @@ impl App {
                 self.call.target = Some(CallTarget::Direct { peer: inc.peer, call_id: inc.call_id.clone() });
                 self.call.status = Some(Status::Connecting);
                 self.push_voice_settings();
-                calls::command(Command::Answer { peer: inc.peer.to_hex(), call_id: inc.call_id, offer: inc.offer });
+                let call_id = inc.call_id.clone();
+                self.call.error = None;
+                self.call.answering = Some(inc);
                 if self.overlay.as_ref().is_some_and(|o| matches!(o, Overlay::IncomingCall)) {
                     self.overlay = None;
+                }
+                return self.call_servers(call_id);
+            }
+            CallMsg::Servers(id, res) => {
+                let peer = match &self.call.target {
+                    Some(CallTarget::Direct { peer, call_id }) if *call_id == id => *peer,
+                    _ => return Task::none(), // hung up meanwhile
+                };
+                let answering = self.call.answering.take();
+                let relay = match res {
+                    Ok(relay) => relay,
+                    Err(e) => {
+                        // Never peer to peer behind their back.
+                        self.call.target = None;
+                        self.call.status = None;
+                        self.call.error = Some(e.clone());
+                        self.toast = Some((format!("📞 {e}"), Instant::now()));
+                        self.notice = Some(e);
+                        return if answering.is_some() { self.reject_call(peer, id) } else { Task::none() };
+                    }
+                };
+                self.call.protected = relay.is_some();
+                match answering {
+                    None => calls::command(Command::Call { peer: peer.to_hex(), call_id: id, relay }),
+                    Some(inc) => {
+                        calls::command(Command::Answer { peer: peer.to_hex(), call_id: id.clone(), offer: inc.offer, relay });
+                        if let Some((from, call, signals)) = self.call.early.take()
+                            && from == peer
+                            && call == id
+                        {
+                            for json in signals {
+                                calls::command(Command::Remote { peer: peer.to_hex(), json });
+                            }
+                        }
+                    }
                 }
             }
             CallMsg::Decline => {
@@ -152,8 +201,7 @@ impl App {
                 if matches!(self.overlay, Some(Overlay::IncomingCall)) {
                     self.overlay = None;
                 }
-                let json = serde_json::json!({"type": "reject", "call": inc.call_id}).to_string();
-                return Task::perform(net::send_call_signal(inc.peer, json, self.dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)));
+                return self.reject_call(inc.peer, inc.call_id);
             }
             CallMsg::Hangup => {
                 calls::command(Command::Hangup);
@@ -161,6 +209,10 @@ impl App {
                 self.call.status = None;
                 self.call.participants.clear();
                 self.call.since = None;
+                // Taken, but the engine did not have it yet: tell them.
+                if let Some(inc) = self.call.answering.take() {
+                    return self.reject_call(inc.peer, inc.call_id);
+                }
             }
             CallMsg::ToggleMute => {
                 self.call.muted = !self.call.muted;
@@ -207,6 +259,18 @@ impl App {
                     self.notice = Some(missed);
                     return Task::none();
                 }
+                if kind == "candidate" && !self.engine_has(&call_id) {
+                    if !self.muted.contains(&peer) {
+                        self.keep_early(peer, call_id, json);
+                    }
+                    return Task::none();
+                }
+                if self.call.answering.as_ref().is_some_and(|i| i.peer == peer && i.call_id == call_id) && kind == "hangup" {
+                    self.call.answering = None;
+                    self.call.target = None;
+                    self.call.status = None;
+                    return Task::none();
+                }
                 calls::command(Command::Remote { peer: peer.to_hex(), json });
             }
             CallMsg::SignalSent(res) => {
@@ -240,6 +304,7 @@ impl App {
                     VoiceEdit::OutVolume(x) => v.output_volume = x,
                     VoiceEdit::PushToTalk(on) => v.push_to_talk = on,
                     VoiceEdit::PttKey(k) => v.ptt_key = k,
+                    VoiceEdit::Protect(on) => v.protect = on,
                     VoiceEdit::Ice(s) => v.ice_servers = s,
                     VoiceEdit::Reset => *v = store::VoiceSettings::default(),
                 }
@@ -259,6 +324,50 @@ impl App {
             CallMsg::Tick => {}
         }
         Task::none()
+    }
+
+    /// The servers for a direct call: none for peer to peer, my own TURN
+    /// servers for a protected one.
+    fn call_servers(&self, call_id: String) -> Task<Message> {
+        let v = &self.settings.voice;
+        let own = calls::own_turn(&v.ice_servers);
+        let servers = match (v.protect, own.is_empty()) {
+            (false, _) => Ok(None),
+            (true, false) => Ok(Some(own)),
+            (true, true) => Err(tr(
+                "No call: your IP address is to stay hidden, but there is no TURN server in the voice settings.",
+                "Kein Anruf: Deine IP-Adresse soll verborgen bleiben, aber in den Spracheinstellungen steht kein TURN-Server.",
+            )
+            .to_string()),
+        };
+        Task::done(Message::Call(CallMsg::Servers(call_id, servers)))
+    }
+
+    fn reject_call(&self, peer: PublicKey, call_id: String) -> Task<Message> {
+        let json = serde_json::json!({"type": "reject", "call": call_id}).to_string();
+        Task::perform(net::send_call_signal(peer, json, self.dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)))
+    }
+
+    /// The engine runs this direct call (I called, or took it and the servers are known).
+    fn engine_has(&self, call_id: &str) -> bool {
+        self.call.answering.is_none() && matches!(&self.call.target, Some(CallTarget::Direct { call_id: id, .. }) if id == call_id)
+    }
+
+    /// Keeps candidates of a call that still rings; the relays may even
+    /// deliver them before the offer.
+    fn keep_early(&mut self, peer: PublicKey, call_id: String, json: String) {
+        let ringing = self.call.incoming.as_ref().or(self.call.answering.as_ref());
+        if ringing.is_some_and(|i| i.peer != peer || i.call_id != call_id) {
+            return;
+        }
+        match &mut self.call.early {
+            Some((p, c, list)) if *p == peer && *c == call_id => {
+                if list.len() < EARLY_MAX {
+                    list.push(json);
+                }
+            }
+            early => *early = Some((peer, call_id, vec![json])),
+        }
     }
 
     fn push_voice_settings(&self) {
@@ -421,6 +530,13 @@ impl App {
         if let Some(t) = time {
             head = head.push(text(t).size(11).color(style::muted()));
         }
+        if matches!(target, CallTarget::Direct { .. }) && self.call.status == Some(Status::Live) {
+            head = head.push(text(if self.call.protected { tr("Protected: your IP is hidden", "Geschützt: deine IP ist verborgen") } else { tr("Direct: they can see your IP", "Direkt: deine IP ist sichtbar") }).size(11).color(if self.call.protected {
+                style::good()
+            } else {
+                style::muted()
+            }));
+        }
         let mut col = column![
             row![
                 head.width(Length::Fill),
@@ -451,6 +567,13 @@ impl App {
             self.avatar(&inc.peer, 84),
             text(self.name(&inc.peer)).size(22).font(style::MANROPE_BOLD),
             text(tr("is calling you …", "ruft dich an …")).size(14).color(style::muted()),
+            text(if self.settings.voice.protect {
+                tr("Protected: they will not see your IP address.", "Geschützt: Deine IP-Adresse bleibt verborgen.")
+            } else {
+                tr("Direct: they will see your IP address when you answer.", "Direkt: Deine IP-Adresse wird sichtbar, wenn du annimmst.")
+            })
+            .size(12)
+            .color(style::muted()),
             row![
                 button(icons::labelled_bold(tr("📵 Decline", "📵 Ablehnen"), 14.0)).padding([10, 20]).style(style::danger_pill).on_press(Message::Call(CallMsg::Decline)),
                 button(icons::labelled_bold(tr("📞 Answer", "📞 Annehmen"), 14.0)).padding([10, 20]).style(style::good_pill).on_press(Message::Call(CallMsg::Accept)),
@@ -675,9 +798,30 @@ impl App {
         }
 
         col = col.push(settings_heading(tr("Direct calls", "Direkte Anrufe")));
+        // Hiding needs a server of one's own; without one the switch stays off
+        // (but can always be turned off).
+        let own = !calls::own_turn(&v.ice_servers).is_empty();
+        col = col.push(
+            toggler(v.protect)
+                .label(tr("Hide my IP address (needs your own TURN server)", "Meine IP-Adresse verbergen (braucht einen eigenen TURN-Server)"))
+                .size(18)
+                .text_size(14)
+                .on_toggle_maybe((own || v.protect).then_some(|on| Message::Call(CallMsg::Voice(VoiceEdit::Protect(on))))),
+        );
+        col = col.push(settings_hint(if v.protect {
+            tr(
+                "Calls run only through the TURN server in the list below: the people you talk to see its address, not yours. If it runs at your home, that is still your home's address.",
+                "Anrufe laufen nur über den TURN-Server in der Liste unten: Deine Gesprächspartner sehen seine Adresse, nicht deine. Steht er bei dir zu Hause, ist das trotzdem die Adresse deines Anschlusses.",
+            )
+        } else {
+            tr(
+                "Calls go from device to device, encrypted: whoever you talk to can see your IP address, and with it roughly where you are.",
+                "Anrufe laufen verschlüsselt von Gerät zu Gerät: Dein Gegenüber kann deine IP-Adresse sehen und damit ungefähr, wo du bist.",
+            )
+        }));
         col = col.push(settings_hint(tr(
-            "Direct calls go peer to peer. STUN finds the way through routers; behind strict firewalls a TURN server relays (turn:user:password@host:port). One per line.",
-            "Direkte Anrufe laufen von Gerät zu Gerät. STUN findet den Weg durch Router; hinter strengen Firewalls leitet ein TURN-Server weiter (turn:nutzer:passwort@host:port). Einer pro Zeile.",
+            "Servers, one per line: STUN finds the way through routers for direct calls, TURN relays (turn:user:password@host:port).",
+            "Server, einer pro Zeile: STUN findet bei direkten Anrufen den Weg durch Router, TURN leitet weiter (turn:nutzer:passwort@host:port).",
         )));
         col = col.push(
             text_input("stun:… / turn:user:pass@host:port", &v.ice_servers.replace('\n', " · "))

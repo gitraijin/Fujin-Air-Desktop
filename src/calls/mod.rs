@@ -56,14 +56,70 @@ pub enum CallEvent {
     Error(String),
 }
 
+/// A TURN server with its login: it passes the (encrypted) call on.
+#[derive(Clone, PartialEq)]
+pub struct Turn {
+    pub urls: Vec<String>,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Turn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Turn({})", self.urls.join(", "))
+    }
+}
+
+/// One line of the server list: "stun:host:port" or "turn:user:pass@host:port".
+pub fn server_line(line: &str) -> Turn {
+    let (scheme, rest) = line.split_once(':').unwrap_or(("stun", line));
+    match rest.rsplit_once('@') {
+        Some((cred, host)) => {
+            let (user, pass) = cred.split_once(':').unwrap_or((cred, ""));
+            Turn { urls: vec![format!("{scheme}:{host}")], username: user.to_string(), password: pass.to_string() }
+        }
+        None => Turn { urls: vec![line.to_string()], username: String::new(), password: String::new() },
+    }
+}
+
+fn is_turn(url: &str) -> bool {
+    url.starts_with("turn:") || url.starts_with("turns:")
+}
+
+/// The TURN servers in the server list: what protected calls run through.
+pub fn own_turn(text: &str) -> Vec<Turn> {
+    text.lines().map(str::trim).filter(|l| is_turn(l)).map(server_line).collect()
+}
+
+/// What the other side may see of a candidate in a protected call: only the
+/// relay's address. Everything else, and the hint where the relay got it from
+/// (raddr), stays here.
+#[cfg_attr(not(feature = "calls"), allow(dead_code))]
+fn relay_only(candidate: &str) -> Option<String> {
+    let mut words: Vec<&str> = candidate.split_whitespace().collect();
+    let typ = words.iter().position(|w| *w == "typ")?;
+    if words.get(typ + 1) != Some(&"relay") {
+        return None;
+    }
+    for (key, clean) in [("raddr", "0.0.0.0"), ("rport", "0")] {
+        if let Some(i) = words.iter().position(|w| *w == key)
+            && let Some(value) = words.get_mut(i + 1)
+        {
+            *value = clean;
+        }
+    }
+    Some(words.join(" "))
+}
+
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Join a LiveKit room with a ticket from the group relay.
     JoinRoom { url: String, token: String },
     /// Call someone directly (their public key in hex).
-    Call { peer: String, call_id: String },
+    /// `relay`: protected, only through these servers; None: peer to peer.
+    Call { peer: String, call_id: String, relay: Option<Vec<Turn>> },
     /// Take an incoming call: their offer.
-    Answer { peer: String, call_id: String, offer: String },
+    Answer { peer: String, call_id: String, offer: String, relay: Option<Vec<Turn>> },
     /// A signal from the peer (answer, candidate, hangup).
     Remote { peer: String, json: String },
     Hangup,
@@ -129,5 +185,27 @@ pub fn devices() -> (Vec<String>, Vec<String>) {
     #[cfg(not(feature = "calls"))]
     {
         (Vec::new(), Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_relay_shows() {
+        let relay = "candidate:1 1 udp 41885439 198.51.100.7 50123 typ relay raddr 203.0.113.9 rport 61000 generation 0";
+        assert_eq!(relay_only(relay).unwrap(), "candidate:1 1 udp 41885439 198.51.100.7 50123 typ relay raddr 0.0.0.0 rport 0 generation 0");
+        assert_eq!(relay_only("candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host generation 0"), None);
+        assert_eq!(relay_only("candidate:1 1 udp 1686052607 203.0.113.9 50000 typ srflx raddr 192.168.1.5 rport 50000"), None);
+        assert_eq!(relay_only(""), None);
+    }
+
+    #[test]
+    fn turn_lines() {
+        assert!(own_turn("stun:stun.example.com:3478").is_empty());
+        let t = own_turn("stun:stun.example.com:3478\n turn:alice:secret@turn.example.com:3478");
+        assert_eq!((t[0].urls[0].as_str(), t[0].username.as_str(), t[0].password.as_str()), ("turn:turn.example.com:3478", "alice", "secret"));
+        assert!(!format!("{t:?}").contains("secret"));
     }
 }

@@ -21,7 +21,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::audio::{self, Shared, FRAME, RATE};
-use super::{emit, CallEvent, Command, Participant, Status};
+use super::{emit, relay_only, server_line, CallEvent, Command, Participant, Status, Turn};
 use crate::store::VoiceSettings;
 
 /// How long a direct call rings before it gives up.
@@ -67,6 +67,9 @@ enum Active {
         call_id: String,
         remote_set: bool,
         pending: Vec<IceCandidate>,
+        /// My candidates so far. While it rings the other app may not keep
+        /// them, so they go out once more after the answer.
+        sent: Arc<Mutex<Vec<String>>>,
     },
 }
 
@@ -196,24 +199,24 @@ impl Engine {
                 emit(CallEvent::Status(Status::Connecting));
                 self.join_room(url, token, itx.clone()).await?;
             }
-            Command::Call { peer, call_id } => {
+            Command::Call { peer, call_id, relay } => {
                 self.end(None).await;
                 emit(CallEvent::Status(Status::Connecting));
-                let (pc, factory) = self.direct(&peer, &call_id, itx.clone())?;
+                let (pc, factory, sent) = self.direct(&peer, &call_id, relay, itx.clone())?;
                 self.add_mic(&pc, &factory)?;
                 // The default (Some(false)) would make the offer send-only: no audio back.
                 let options = OfferOptions { offer_to_receive_audio: None, offer_to_receive_video: None, ..OfferOptions::default() };
                 let offer = pc.create_offer(options).await.map_err(|e| e.to_string())?;
                 pc.set_local_description(offer.clone()).await.map_err(|e| e.to_string())?;
                 emit(CallEvent::Signal { peer: peer.clone(), json: json!({"type": "offer", "call": call_id, "sdp": offer.to_string(), "media": "audio"}).to_string() });
-                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: false, pending: Vec::new() });
+                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: false, pending: Vec::new(), sent });
                 self.ringing_since = Some(Instant::now());
                 emit(CallEvent::Status(Status::Ringing));
             }
-            Command::Answer { peer, call_id, offer } => {
+            Command::Answer { peer, call_id, offer, relay } => {
                 self.end(None).await;
                 emit(CallEvent::Status(Status::Connecting));
-                let (pc, factory) = self.direct(&peer, &call_id, itx.clone())?;
+                let (pc, factory, sent) = self.direct(&peer, &call_id, relay, itx.clone())?;
                 let desc = SessionDescription::parse(&offer, SdpType::Offer).map_err(|e| e.to_string())?;
                 pc.set_remote_description(desc).await.map_err(|e| e.to_string())?;
                 // The microphone after the offer: it then rides on the offered
@@ -223,7 +226,7 @@ impl Engine {
                 let answer = pc.create_answer(AnswerOptions::default()).await.map_err(|e| e.to_string())?;
                 pc.set_local_description(answer.clone()).await.map_err(|e| e.to_string())?;
                 emit(CallEvent::Signal { peer: peer.clone(), json: json!({"type": "answer", "call": call_id, "sdp": answer.to_string()}).to_string() });
-                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: true, pending: Vec::new() });
+                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: true, pending: Vec::new(), sent });
             }
             Command::Remote { peer, json } => self.on_remote(&peer, &json).await?,
             Command::Hangup => {
@@ -238,7 +241,7 @@ impl Engine {
 
     async fn on_remote(&mut self, from: &str, text: &str) -> Result<(), String> {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        let Some(Active::Direct { pc, peer, call_id, remote_set, pending, .. }) = self.call.as_mut() else { return Ok(()) };
+        let Some(Active::Direct { pc, peer, call_id, remote_set, pending, sent, .. }) = self.call.as_mut() else { return Ok(()) };
         if peer != from || v.get("call").and_then(|c| c.as_str()) != Some(call_id.as_str()) {
             return Ok(());
         }
@@ -251,6 +254,9 @@ impl Engine {
                 *remote_set = true;
                 for c in pending.drain(..) {
                     let _ = pc.add_ice_candidate(c).await;
+                }
+                for json in sent.lock().unwrap().iter() {
+                    emit(CallEvent::Signal { peer: peer.clone(), json: json.clone() });
                 }
                 self.ringing_since = None;
                 emit(CallEvent::Status(Status::Connecting));
@@ -409,20 +415,29 @@ impl Engine {
         Ok(())
     }
 
-    /// A peer connection for a direct call, with my microphone on it.
-    fn direct(&mut self, peer: &str, call_id: &str, itx: mpsc::UnboundedSender<Internal>) -> Result<(PeerConnection, PeerConnectionFactory), String> {
+    /// A peer connection for a direct call. With `relay` it only ever uses
+    /// those servers: no way around them, even if that means no call.
+    fn direct(&mut self, peer: &str, call_id: &str, relay: Option<Vec<Turn>>, itx: mpsc::UnboundedSender<Internal>) -> Result<Direct, String> {
         let factory = PeerConnectionFactory::default();
         let mut config = RtcConfiguration::default();
-        config.ice_servers = ice_servers(&self.settings.ice_servers);
+        let protected = relay.is_some();
+        config.ice_servers = match relay {
+            Some(list) if list.is_empty() => return Err(crate::tr("No relay server for a protected call.", "Kein Relay-Server für einen geschützten Anruf.").into()),
+            Some(list) => list.into_iter().map(ice_server).collect(),
+            None => ice_servers(&self.settings.ice_servers),
+        };
         config.continual_gathering_policy = ContinualGatheringPolicy::GatherContinually;
-        config.ice_transport_type = IceTransportsType::All;
+        config.ice_transport_type = if protected { IceTransportsType::Relay } else { IceTransportsType::All };
         let pc = factory.create_peer_connection(config).map_err(|e| e.to_string())?;
         let (p, c) = (peer.to_string(), call_id.to_string());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let keep = sent.clone();
         pc.on_ice_candidate(Some(Box::new(move |cand: IceCandidate| {
-            emit(CallEvent::Signal {
-                peer: p.clone(),
-                json: json!({"type": "candidate", "call": c, "candidate": cand.candidate(), "sdpMid": cand.sdp_mid(), "sdpMLineIndex": cand.sdp_mline_index()}).to_string(),
-            });
+            let line = if protected { relay_only(&cand.candidate()) } else { Some(cand.candidate()) };
+            let Some(line) = line else { return };
+            let json = json!({"type": "candidate", "call": c, "candidate": line, "sdpMid": cand.sdp_mid(), "sdpMLineIndex": cand.sdp_mline_index()}).to_string();
+            keep.lock().unwrap().push(json.clone());
+            emit(CallEvent::Signal { peer: p.clone(), json });
         })));
         let shared = self.ensure_audio();
         let handle = tokio::runtime::Handle::current();
@@ -456,7 +471,7 @@ impl Engine {
         self.people.lock().unwrap().clear();
         self.people.lock().unwrap().push(peer.to_string());
         let _ = itx;
-        Ok((pc, factory))
+        Ok((pc, factory, sent))
     }
 }
 
@@ -469,22 +484,16 @@ impl Engine {
     }
 }
 
+/// A connection, its factory, and the candidates it has sent.
+type Direct = (PeerConnection, PeerConnectionFactory, Arc<Mutex<Vec<String>>>);
+
 /// "stun:host:port" and "turn:user:pass@host:port" lines.
 fn ice_servers(text: &str) -> Vec<IceServer> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|line| {
-            let (scheme, rest) = line.split_once(':').unwrap_or(("stun", line));
-            match rest.rsplit_once('@') {
-                Some((cred, host)) => {
-                    let (user, pass) = cred.split_once(':').unwrap_or((cred, ""));
-                    IceServer { urls: vec![format!("{scheme}:{host}")], username: user.to_string(), password: pass.to_string() }
-                }
-                None => IceServer { urls: vec![line.to_string()], username: String::new(), password: String::new() },
-            }
-        })
-        .collect()
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| ice_server(server_line(l))).collect()
+}
+
+fn ice_server(t: Turn) -> IceServer {
+    IceServer { urls: t.urls, username: t.username, password: t.password }
 }
 
 #[cfg(test)]
@@ -497,5 +506,66 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s[1].urls[0], "turn:turn.example.com:3478");
         assert_eq!((s[1].username.as_str(), s[1].password.as_str()), ("alice", "secret"));
+    }
+
+    /// Two engines call each other through a real TURN server and nothing
+    /// but the relay's address may reach the other side:
+    ///
+    ///     FUJIN_TEST_TURN=turn:user:pass@host:3478 cargo test protected_call -- --ignored
+    ///
+    /// FUJIN_TEST_TURN=direct: the same call peer to peer.
+    #[test]
+    #[ignore = "needs a TURN server"]
+    fn protected_call() {
+        let what = std::env::var("FUJIN_TEST_TURN").expect("FUJIN_TEST_TURN");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        rt.block_on(async move {
+            let protected = what != "direct";
+            let relay = protected.then(|| super::super::own_turn(&what));
+            let (a, b) = ("aaaaaaaaaaaa".to_string(), "bbbbbbbbbbbb".to_string());
+            let mut events = super::super::events_tx().subscribe();
+            let (ta, ra) = mpsc::unbounded_channel();
+            let (tb, rb) = mpsc::unbounded_channel();
+            std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(Engine::default().run(ra)));
+            std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(Engine::default().run(rb)));
+            let id = "call".to_string();
+            ta.send(Command::Call { peer: b.clone(), call_id: id.clone(), relay: relay.clone() }).unwrap();
+            let (mut live, mut candidates) = (0, 0);
+            let done = tokio::time::timeout(Duration::from_secs(25), async {
+                while live < 2 {
+                    match events.recv().await.unwrap() {
+                        CallEvent::Status(Status::Live) => live += 1,
+                        CallEvent::Status(Status::Ended(why)) if !why.is_empty() => panic!("ended: {why}"),
+                        // A build machine has no microphone; the connection is what counts.
+                        CallEvent::Error(e) => println!("error: {e}"),
+                        CallEvent::Signal { peer, json } => {
+                            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+                            if let Some(c) = v["candidate"].as_str() {
+                                candidates += 1;
+                                println!("{c}");
+                                assert!(!protected || c.contains("typ relay") && c.contains("raddr 0.0.0.0 rport 0"), "{c}");
+                            }
+                            for line in v["sdp"].as_str().unwrap_or("").lines() {
+                                assert!(!protected || !line.starts_with("a=candidate") && !(line.starts_with("c=") && !line.contains("0.0.0.0")), "{line}");
+                            }
+                            // Like the app: what comes while it rings is lost here, the
+                            // caller has to send it again.
+                            if v["type"] == "offer" {
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                tb.send(Command::Answer { peer: a.clone(), call_id: id.clone(), offer: v["sdp"].as_str().unwrap().into(), relay: relay.clone() }).unwrap();
+                            } else if peer == b {
+                                tb.send(Command::Remote { peer: a.clone(), json }).unwrap();
+                            } else {
+                                ta.send(Command::Remote { peer: b.clone(), json }).unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            assert!(done.is_ok(), "no connection ({live} of 2 sides, {candidates} candidates)");
+            assert!(candidates > 1);
+        });
     }
 }
