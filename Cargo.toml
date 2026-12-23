@@ -7,7 +7,7 @@ edition = "2024"
 default = ["calls", "media"]
 # Voice calls: LiveKit rooms and direct WebRTC calls. Links libwebrtc
 # (prebuilt, downloaded at build time; needs clang on Linux).
-calls = ["dep:livekit", "dep:cpal", "dep:nnnoiseless", "dep:glib", "dep:x11rb"]
+calls = ["dep:livekit", "dep:cpal", "dep:nnnoiseless", "dep:glib", "dep:x11rb", "dep:windows-sys"]
 # Live streams, music, podcasts and videos in the app (GStreamer; needs
 # gstreamer1-devel and gstreamer1-plugins-base-devel to build).
 media = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
@@ -72,6 +72,8 @@ x11rb = { version = "0.13", features = ["xfixes"], optional = true }
 
 [target."cfg(windows)".dependencies]
 tray-icon = "0.28.0"
+# Screen sharing: the mouse pointer, which is not in the picture of a screen.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"], optional = true }
 # Only to see at start whether there is a real graphics card (iced brings it).
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
 

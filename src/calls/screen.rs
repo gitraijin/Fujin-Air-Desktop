@@ -42,7 +42,9 @@ fn capturer(kind: Option<bool>) -> Option<DesktopCapturer> {
         None => DesktopCaptureSourceType::Screen,
     };
     let mut options = DesktopCapturerOptions::new(kind);
-    options.set_include_cursor(true);
+    // Windows: windows come with the pointer, screens mostly without (it
+    // depends on the graphics driver), so there it is always drawn here.
+    options.set_include_cursor(!(cfg!(windows) && kind == DesktopCaptureSourceType::Screen));
     #[cfg(target_os = "macos")]
     options.set_sck_system_picker(false);
     DesktopCapturer::new(options)
@@ -137,8 +139,8 @@ fn run(what: ShareSource, out: NativeVideoSource, running: Arc<AtomicBool>, repo
     });
     let (go, st, bad, rep) = (running.clone(), started.clone(), failed.clone(), report.clone());
     let mut previewed: Option<Instant> = None;
-    #[cfg(target_os = "linux")]
-    let pointer = what.window.and_then(|_| pointer::Pointer::new());
+    #[cfg(any(target_os = "linux", windows))]
+    let mut pointer = pointer::Pointer::new(&what);
     c.start_capture(source, move |frame| {
         let f = match frame {
             Ok(f) => f,
@@ -154,8 +156,8 @@ fn run(what: ShareSource, out: NativeVideoSource, running: Arc<AtomicBool>, repo
         let (sy, su, sv) = buf.strides();
         let (y, u, v) = buf.data_mut();
         yuv_helper::argb_to_i420(f.data(), f.stride(), y, sy, u, su, v, sv, w, h);
-        #[cfg(target_os = "linux")]
-        if let Some(p) = &pointer {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(p) = &mut pointer {
             p.draw(&mut buf, f.left(), f.top());
         }
         let (tw, th) = fit(w as u32, h as u32, (MAX_W, MAX_H));
@@ -192,20 +194,24 @@ fn run(what: ShareSource, out: NativeVideoSource, running: Arc<AtomicBool>, repo
 #[cfg(target_os = "linux")]
 mod pointer {
     use livekit::webrtc::prelude::*;
+
+    use super::blend;
     use x11rb::protocol::xfixes::ConnectionExt;
     use x11rb::rust_connection::RustConnection;
 
     pub struct Pointer(RustConnection);
 
     impl Pointer {
-        pub fn new() -> Option<Self> {
+        pub fn new(what: &super::ShareSource) -> Option<Self> {
+            // Wayland's own question comes with the pointer.
+            what.window?;
             let (c, _) = x11rb::connect(None).ok()?;
             c.xfixes_query_version(4, 0).ok()?.reply().ok()?;
             Some(Self(c))
         }
 
         /// Draws it where it is; the picture starts at `left`, `top` of the desktop.
-        pub fn draw(&self, buf: &mut I420Buffer, left: i32, top: i32) {
+        pub fn draw(&mut self, buf: &mut I420Buffer, left: i32, top: i32) {
             let Some(c) = self.0.xfixes_get_cursor_image().ok().and_then(|c| c.reply().ok()) else { return };
             // Of a window: only while the pointer is on it.
             let (px, py) = (c.x as i32 - left, c.y as i32 - top);
@@ -215,25 +221,172 @@ mod pointer {
             blend(buf, &c.cursor_image, c.width as usize, px - c.xhot as i32, py - c.yhot as i32);
         }
     }
+}
 
-    /// Puts a picture (ARGB, colours already multiplied by alpha) onto `buf`.
-    pub fn blend(buf: &mut I420Buffer, image: &[u32], width: usize, x0: i32, y0: i32) {
-        let (w, h) = (buf.width() as i32, buf.height() as i32);
-        let (sy, su, sv) = buf.strides();
-        let (ys, us, vs) = buf.data_mut();
-        let mix = |old: &mut u8, new: i32, a: i32| *old = (new + *old as i32 * (255 - a) / 255).clamp(0, 255) as u8;
-        for (i, p) in image.iter().enumerate() {
-            let (x, y) = (x0 + (i % width) as i32, y0 + (i / width) as i32);
-            let [a, r, g, b] = p.to_be_bytes().map(i32::from);
-            if a == 0 || x < 0 || y < 0 || x >= w || y >= h {
-                continue;
+/// The mouse pointer on a shared screen under Windows.
+#[cfg(windows)]
+mod pointer {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+
+    use livekit::webrtc::prelude::*;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DISPLAY_DEVICEW, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsExW, GetDC, GetDIBits, GetObjectW, HBITMAP, ReleaseDC,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, ICONINFO};
+
+    use super::blend;
+
+    pub struct Pointer {
+        /// Where the shared screen starts on the desktop.
+        origin: (i32, i32),
+        /// The last shape: its handle, the picture, the width, the hot spot.
+        shape: Option<(usize, Vec<u32>, usize, (i32, i32))>,
+    }
+
+    impl Pointer {
+        pub fn new(what: &super::ShareSource) -> Option<Self> {
+            if what.window != Some(false) {
+                return None;
             }
-            // BT.601, as in the conversion of the rest; the offsets count by alpha.
-            mix(&mut ys[y as usize * sy as usize + x as usize], (66 * r + 129 * g + 25 * b) / 256 + 16 * a / 255, a);
-            if x % 2 == 0 && y % 2 == 0 {
-                mix(&mut us[y as usize / 2 * su as usize + x as usize / 2], (-38 * r - 74 * g + 112 * b) / 256 + 128 * a / 255, a);
-                mix(&mut vs[y as usize / 2 * sv as usize + x as usize / 2], (112 * r - 94 * g - 18 * b) / 256 + 128 * a / 255, a);
+            // libwebrtc's number of a screen is that of the display device.
+            let origin = unsafe {
+                let mut device: DISPLAY_DEVICEW = zeroed();
+                device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+                let mut mode: DEVMODEW = zeroed();
+                mode.dmSize = size_of::<DEVMODEW>() as u16;
+                if EnumDisplayDevicesW(null(), what.id as u32, &mut device, 0) == 0 || EnumDisplaySettingsExW(device.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode, 0) == 0 {
+                    return None;
+                }
+                let at = mode.Anonymous1.Anonymous2.dmPosition;
+                (at.x, at.y)
+            };
+            Some(Self { origin, shape: None })
+        }
+
+        pub fn draw(&mut self, buf: &mut I420Buffer, _left: i32, _top: i32) {
+            let mut info: CURSORINFO = unsafe { zeroed() };
+            info.cbSize = size_of::<CURSORINFO>() as u32;
+            if unsafe { GetCursorInfo(&mut info) } == 0 || info.flags & CURSOR_SHOWING == 0 {
+                return;
             }
+            let handle = info.hCursor as usize;
+            if self.shape.as_ref().is_none_or(|s| s.0 != handle) {
+                let Some((image, width, hot)) = shape(info.hCursor) else { return };
+                self.shape = Some((handle, image, width, hot));
+            }
+            let Some((_, image, width, hot)) = &self.shape else { return };
+            blend(buf, image, *width, info.ptScreenPos.x - self.origin.0 - hot.0, info.ptScreenPos.y - self.origin.1 - hot.1);
+        }
+    }
+
+    type Shape = (Vec<u32>, usize, (i32, i32));
+
+    fn shape(cursor: HCURSOR) -> Option<Shape> {
+        unsafe {
+            let mut icon: ICONINFO = zeroed();
+            if GetIconInfo(cursor, &mut icon) == 0 {
+                return None;
+            }
+            // Two copies that belong to us.
+            let mask = pixels(icon.hbmMask);
+            let color = pixels(icon.hbmColor);
+            for b in [icon.hbmMask, icon.hbmColor] {
+                if !b.is_null() {
+                    DeleteObject(b);
+                }
+            }
+            let (mask, width) = mask?;
+            Some((argb(&mask, color.map(|c| c.0), width), width, (icon.xHotspot as i32, icon.yHotspot as i32)))
+        }
+    }
+
+    /// A bitmap as rows of 0xAARRGGBB from the top, and its width.
+    unsafe fn pixels(bitmap: HBITMAP) -> Option<(Vec<u32>, usize)> {
+        if bitmap.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut size: BITMAP = zeroed();
+            if GetObjectW(bitmap, size_of::<BITMAP>() as i32, (&raw mut size).cast()) == 0 {
+                return None;
+            }
+            let (w, h) = (size.bmWidth, size.bmHeight);
+            // Pointers are small; anything else is not one.
+            if !(1..=1024).contains(&w) || !(1..=2048).contains(&h) {
+                return None;
+            }
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..zeroed() };
+            let mut out = vec![0u32; (w * h) as usize];
+            let dc = GetDC(null_mut());
+            let lines = GetDIBits(dc, bitmap, 0, h as u32, out.as_mut_ptr().cast(), &mut info, DIB_RGB_COLORS);
+            ReleaseDC(null_mut(), dc);
+            (lines == h).then_some((out, w as usize))
+        }
+    }
+
+    /// One picture with premultiplied alpha out of a pointer's two bitmaps.
+    fn argb(mask: &[u32], color: Option<Vec<u32>>, width: usize) -> Vec<u32> {
+        let clear = |p: u32| p & 0xFF_FFFF != 0;
+        match color {
+            Some(color) if color.iter().any(|p| p >> 24 != 0) => color
+                .into_iter()
+                .map(|p| {
+                    let [a, r, g, b] = p.to_be_bytes();
+                    let by = |c: u8| (c as u32 * a as u32 / 255) as u8;
+                    u32::from_be_bytes([a, by(r), by(g), by(b)])
+                })
+                .collect(),
+            // No alpha: the mask says what is clear.
+            Some(color) => color.into_iter().zip(mask).map(|(p, m)| if clear(*m) { 0 } else { p | 0xFF00_0000 }).collect(),
+            // Black and white: the clear part above, white below; both set
+            // means "invert", drawn in black (text cursor).
+            None => {
+                let half = mask.len() / 2 / width * width;
+                (0..half)
+                    .map(|i| match (clear(mask[i]), clear(mask[half + i])) {
+                        (true, false) => 0,
+                        (false, true) => 0xFFFF_FFFF,
+                        _ => 0xFF00_0000,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::argb;
+
+        #[test]
+        fn pointer_pictures() {
+            const W: u32 = 0xFF_FFFF;
+            assert_eq!(argb(&[W, 0, 0, W, 0, 0, W, W], None, 4), [0, 0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000]);
+            assert_eq!(argb(&[W, 0], Some(vec![5, 0x10_2030]), 2), [0, 0xFF10_2030]);
+            assert_eq!(argb(&[0], Some(vec![0x80FF_0000]), 1), [0x8080_0000]);
+        }
+    }
+}
+
+/// Puts a picture (ARGB, colours already multiplied by alpha) onto `buf`.
+#[cfg(any(target_os = "linux", windows))]
+fn blend(buf: &mut I420Buffer, image: &[u32], width: usize, x0: i32, y0: i32) {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    let (sy, su, sv) = buf.strides();
+    let (ys, us, vs) = buf.data_mut();
+    let mix = |old: &mut u8, new: i32, a: i32| *old = (new + *old as i32 * (255 - a) / 255).clamp(0, 255) as u8;
+    for (i, p) in image.iter().enumerate() {
+        let (x, y) = (x0 + (i % width) as i32, y0 + (i / width) as i32);
+        let [a, r, g, b] = p.to_be_bytes().map(i32::from);
+        if a == 0 || x < 0 || y < 0 || x >= w || y >= h {
+            continue;
+        }
+        // BT.601, as in the conversion of the rest; the offsets count by alpha.
+        mix(&mut ys[y as usize * sy as usize + x as usize], (66 * r + 129 * g + 25 * b) / 256 + 16 * a / 255, a);
+        if x % 2 == 0 && y % 2 == 0 {
+            mix(&mut us[y as usize / 2 * su as usize + x as usize / 2], (-38 * r - 74 * g + 112 * b) / 256 + 128 * a / 255, a);
+            mix(&mut vs[y as usize / 2 * sv as usize + x as usize / 2], (112 * r - 94 * g - 18 * b) / 256 + 128 * a / 255, a);
         }
     }
 }
@@ -311,13 +464,13 @@ mod tests {
         assert_eq!(fit(3, 9000, (1920, 1200)), (2, 1200));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn pointer_on_picture() {
         let mut buf = I420Buffer::new_black(8, 8);
         // 2 x 2 white, half off the right edge and half off the top.
-        pointer::blend(&mut buf, &[0xFFFF_FFFF; 4], 2, 7, -1);
-        pointer::blend(&mut buf, &[0xFFFF_0000, 0, 0, 0], 2, 2, 2);
+        blend(&mut buf, &[0xFFFF_FFFF; 4], 2, 7, -1);
+        blend(&mut buf, &[0xFFFF_0000, 0, 0, 0], 2, 2, 2);
         let p = picture(&buf);
         let at = |x: usize, y: usize| &p.rgba[(y * 8 + x) * 4..][..3];
         assert!(at(7, 0).iter().all(|c| *c > 240), "{:?}", at(7, 0));
