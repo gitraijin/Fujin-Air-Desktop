@@ -5070,7 +5070,7 @@ impl App {
                 let id = note.id;
                 let article = note.kind == Kind::LongFormTextNote;
                 if !article {
-                    items.push(entry(format!("💬 {}", tr("Open thread", "Thread öffnen")), Some(Message::OpenThread(id))));
+                    items.push(entry(format!("💬 {}", tr("Open thread", "Faden öffnen")), Some(Message::OpenThread(id))));
                 }
                 items.push(entry(format!("⤢ {}", if article { tr("Read article", "Artikel lesen") } else { tr("Show big", "Groß anzeigen") }), Some(if article { Message::Media(media_ui::MediaMsg::Read(id)) } else { Message::OpenReader(id, false) })));
                 items.push(entry(format!("📋 {}", tr("Copy text", "Text kopieren")), Some(Message::CopyNote(id))));
@@ -5269,7 +5269,7 @@ impl App {
         .spacing(6);
         if !article {
             actions = actions.push(
-                button(icons::labelled(format!("💬 {}", tr("Thread", "Thread")), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::MenuPick(Box::new(Message::OpenThreadFromReader(id)))),
+                button(icons::labelled(format!("💬 {}", tr("Thread", "Faden")), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::MenuPick(Box::new(Message::OpenThreadFromReader(id)))),
             );
         }
         if self.can_sign() {
@@ -6704,8 +6704,8 @@ impl App {
             // Who it answers (when that note is here), and a jump into the thread.
             let parent = feed::thread_refs(&note).1.and_then(|p| self.notes.get(&p).or_else(|| self.quoted.get(&p)));
             let label = match parent {
-                Some(p) => format!("↪ {} {} · {}", tr("Reply to", "Antwort an"), self.name(&p.pubkey), tr("go to the thread", "zum Thread")),
-                None => format!("↪ {} · {}", tr("Reply in a thread", "Antwort in einem Thread"), tr("go to the thread", "zum Thread")),
+                Some(p) => format!("↪ {} {} · {}", tr("Reply to", "Antwort an"), self.name(&p.pubkey), tr("go to the thread", "zum Faden")),
+                None => format!("↪ {} · {}", tr("Reply in a thread", "Antwort in einem Faden"), tr("go to the thread", "zum Faden")),
             };
             col = col.push(
                 button(text(label).size(12).color(style::lilac()))
@@ -6766,7 +6766,7 @@ impl App {
         if article {
             actions = actions.push(button(icons::labelled(format!("📖 {}", tr("Read", "Lesen")), 12.0)).padding([2, 8]).style(style::ghost).on_press(Message::Media(media_ui::MediaMsg::Read(id))));
         } else {
-            actions = actions.push(button(icons::labelled(format!("💬 {}", tr("Thread", "Thread")), 12.0)).padding([2, 8]).style(style::ghost).on_press(Message::OpenThread(id)));
+            actions = actions.push(button(icons::labelled(format!("💬 {}", tr("Thread", "Faden")), 12.0)).padding([2, 8]).style(style::ghost).on_press(Message::OpenThread(id)));
         }
         if self.can_sign() {
             if !article {
@@ -6995,14 +6995,14 @@ impl App {
         let mut col = Column::new().spacing(8).padding([12, 14]);
         col = col.push(
             row![
-                text(tr("Thread", "Thread")).font(style::MANROPE_BOLD).size(16).width(Length::Fill),
+                text(tr("Thread", "Faden")).font(style::MANROPE_BOLD).size(16).width(Length::Fill),
                 button(icons::line(Line::Close, 15.0)).style(style::ghost).on_press(Message::CloseThread),
             ]
             .align_y(Alignment::Center),
         );
         match self.thread_root.and_then(|r| self.notes.get(&r)) {
             Some(root) => col = col.push(self.note_card_in(root, None, true)),
-            None => col = col.push(mascot::loading(tr("Loading the start of the thread…", "Anfang des Threads wird geladen …"))),
+            None => col = col.push(mascot::loading(tr("Loading the start of the thread…", "Anfang des Fadens wird geladen …"))),
         }
         if self.thread_ids.is_empty() {
             col = col.push(text(tr("No replies yet.", "Noch keine Antworten.")).size(13).color(style::muted()));
@@ -8140,7 +8140,7 @@ impl App {
         };
         let mut col = column![
             settings_heading(tr("Spam filter", "Spam-Filter")),
-            settings_hint(tr("Applies to \"All\" and to thread replies.", "Gilt für „Alle“ und für Thread-Antworten.")),
+            settings_hint(tr("Applies to \"All\" and to thread replies.", "Gilt für „Alle“ und für Antworten im Faden.")),
             choice(SpamFilter::Off, tr("Off", "Aus"), tr("Show everything.", "Alles zeigen.")),
             choice(SpamFilter::Basic, tr("Basic", "Einfach"), tr("Hide junk (long unbroken blobs) and people without a profile.", "Müll (lange Zeichenblöcke) und Leute ohne Profil ausblenden.")),
             choice(SpamFilter::Network, tr("Only my network", "Nur mein Netzwerk"), tr("Only people I follow and the people they follow.", "Nur Leute, denen ich folge, und deren Gefolgte.")),

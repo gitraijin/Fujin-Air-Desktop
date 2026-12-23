@@ -971,7 +971,7 @@ impl App {
         let go = |p: GroupPage| Message::Ui(UiMsg::Page(p));
         col = col
             .push(self.slim_icon(Line::Chat, tr("Chat", "Chat").into(), page == GroupPage::Chat, 0, go(GroupPage::Chat)))
-            .push(self.slim_icon(Line::Thread, tr("Threads", "Threads").into(), page == GroupPage::Threads, 0, go(GroupPage::Threads)))
+            .push(self.slim_icon(Line::Thread, tr("Threads", "Fäden").into(), page == GroupPage::Threads, 0, go(GroupPage::Threads)))
             .push(self.slim_icon(Line::People, tr("Members", "Mitglieder").into(), page == GroupPage::Members, 0, go(GroupPage::Members)));
         if crate::calls::AVAILABLE {
             use crate::call_ui::{CallMsg, CallTarget};
@@ -1397,7 +1397,7 @@ impl App {
         let page = self.ui.page;
         col = col.push(nav(Line::Chat, tr("Chat", "Chat").into(), page == GroupPage::Chat, Message::Ui(UiMsg::Page(GroupPage::Chat))));
         let threads = self.ui.threads.get(group).map(Vec::len).unwrap_or(0);
-        let label = if threads > 0 { format!("{} · {threads}", tr("Threads", "Threads")) } else { tr("Threads", "Threads").into() };
+        let label = if threads > 0 { format!("{} · {threads}", tr("Threads", "Fäden")) } else { tr("Threads", "Fäden").into() };
         col = col.push(nav(Line::Thread, label, page == GroupPage::Threads, Message::Ui(UiMsg::Page(GroupPage::Threads))));
         let members = self.members.get(group).map(|(_, l)| l.len()).unwrap_or(0);
         col = col.push(nav(Line::People, format!("{} · {members}", tr("Members", "Mitglieder")), page == GroupPage::Members, Message::Ui(UiMsg::Page(GroupPage::Members))));
@@ -1875,11 +1875,11 @@ impl App {
             return self.view_group_thread(root);
         }
         let right: Element<'_, Message> = if self.can_sign() && self.is_member(group) {
-            button(icons::labelled_bold(tr("+ New thread", "+ Neuer Thread"), 13.0)).padding([7, 14]).style(style::pill).on_press(Message::Ui(UiMsg::NewThread(!self.ui.new_thread))).into()
+            button(icons::labelled_bold(tr("+ New thread", "+ Neuer Faden"), 13.0)).padding([7, 14]).style(style::pill).on_press(Message::Ui(UiMsg::NewThread(!self.ui.new_thread))).into()
         } else {
             row![].into()
         };
-        let head = page_header(Line::Thread, tr("Threads", "Threads"), right);
+        let head = page_header(Line::Thread, tr("Threads", "Fäden"), right);
         let mut col = Column::new().spacing(6).padding([14, 22]);
         if self.ui.new_thread {
             col = col.push(
@@ -1890,7 +1890,7 @@ impl App {
                         row![
                             space().width(Length::Fill),
                             button(text(tr("Cancel", "Abbrechen")).size(13)).padding([7, 14]).style(style::ghost).on_press(Message::Ui(UiMsg::NewThread(false))),
-                            button(text(if self.ui.posting { tr("Posting…", "Sendet …") } else { tr("Post thread", "Thread posten") }).size(13).font(style::MANROPE_BOLD))
+                            button(text(if self.ui.posting { tr("Posting…", "Sendet …") } else { tr("Post thread", "Faden posten") }).size(13).font(style::MANROPE_BOLD))
                                 .padding([7, 16])
                                 .style(style::pill)
                                 .on_press_maybe((!self.ui.posting && !self.ui.thread_title.trim().is_empty()).then_some(Message::Ui(UiMsg::PostThread))),
@@ -1905,7 +1905,7 @@ impl App {
         }
         let list = self.ui.threads.get(group).map(Vec::as_slice).unwrap_or(&[]);
         if list.is_empty() && !self.ui.new_thread {
-            col = col.push(container(text(tr("No threads yet. Start one for a longer conversation.", "Noch keine Threads. Starte einen für ein längeres Gespräch.")).size(14).color(style::muted())).padding(20));
+            col = col.push(container(text(tr("No threads yet. Start one for a longer conversation.", "Noch keine Fäden. Starte einen für ein längeres Gespräch.")).size(14).color(style::muted())).padding(20));
         }
         for t in list {
             let title = thread_title(t);
@@ -1929,8 +1929,8 @@ impl App {
     }
 
     fn view_group_thread<'a>(&'a self, root: &'a Event) -> Element<'a, Message> {
-        let back: Element<'a, Message> = button(icons::labelled(tr("← All threads", "← Alle Threads"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::OpenThread(None))).into();
-        let head = page_header(Line::Thread, tr("Thread", "Thread"), back);
+        let back: Element<'a, Message> = button(icons::labelled(tr("← All threads", "← Alle Fäden"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::OpenThread(None))).into();
+        let head = page_header(Line::Thread, tr("Thread", "Faden"), back);
         let mut col = Column::new().spacing(10).padding([16, 24]);
         col = col.push(text(thread_title(root)).size(24).font(style::MANROPE_BOLD));
         col = col.push(self.post_block(root));
@@ -1941,7 +1941,7 @@ impl App {
             col = col.push(self.post_block(c));
         }
         let body = kinetic::chat(vscroll(col).anchor_bottom().height(Length::Fill));
-        let input = crate::draft::editor(&self.ui.comment, "thread_comment", tr("Reply to the thread", "Im Thread antworten"), (self.can_sign() && !self.ui.posting).then_some(comment_action as fn(_) -> _), Message::Ui(UiMsg::SendComment), 12);
+        let input = crate::draft::editor(&self.ui.comment, "thread_comment", tr("Reply to the thread", "Im Faden antworten"), (self.can_sign() && !self.ui.posting).then_some(comment_action as fn(_) -> _), Message::Ui(UiMsg::SendComment), 12);
         let composer = container(row![input, crate::draft::enter_switch(Message::ToggleEnter)].spacing(6).align_y(Alignment::Center)).padding([10, 18]);
         container(column![head, body, composer]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
@@ -2135,7 +2135,7 @@ impl App {
             ("Tab", tr("Take the @name or :emoji: suggestion", "@Name- oder :Emoji:-Vorschlag übernehmen")),
             ("Ctrl + + / − / 0", tr("Zoom", "Zoom")),
             ("Right click", tr("Menu for messages, people and groups", "Menü für Nachrichten, Personen und Gruppen")),
-            ("Double click", tr("Open a note as thread", "Notiz als Thread öffnen")),
+            ("Double click", tr("Open a note as thread", "Notiz als Faden öffnen")),
             ("**bold**  *italic*", tr("Formatting in messages", "Formatierung in Nachrichten")),
             ("`code`  ~~strike~~", tr("Code and strike-through", "Code und durchgestrichen")),
             ("> quote", tr("A quote line", "Eine Zitat-Zeile")),
