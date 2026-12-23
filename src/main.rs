@@ -25,6 +25,9 @@ mod people;
 mod network_ui;
 mod tray;
 mod kinetic;
+mod mascot;
+mod red;
+mod search;
 mod marquee;
 mod media;
 mod media_ui;
@@ -41,6 +44,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use icons::Line;
 use iced::widget::{
     button, column, container, image, mouse_area, row, scrollable, space, svg, text, text_editor, text_input, Column, Row,
 };
@@ -78,6 +82,7 @@ pub fn main() -> iced::Result {
         console::info("start", format!("no graphics card, only {adapter}: drawing with tiny-skia"));
     }
     fonts::use_bitmap_emoji();
+    fonts::use_real_serif();
     // A daemon, not a one-window application: the window can close while
     // Fujin Air keeps running in the tray (Wayland cannot hide windows).
     iced::daemon(App::boot, App::step, App::view_window)
@@ -191,6 +196,7 @@ struct App {
 
     profiles: HashMap<PublicKey, Metadata>,
     people: people::PeopleState,
+    search: search::SearchState,
     network: network_ui::NetState,
     /// The main window, while it is open.
     window: Option<iced::window::Id>,
@@ -257,6 +263,7 @@ struct App {
     feed_offsets: HashMap<feed::Tab, f32>,
     profile_offset: Option<(PublicKey, f32)>,
     chat_offsets: HashMap<GroupRef, f32>,
+    page_offsets: HashMap<Section, f32>,
     /// Right after a page change a rebuilt list reports offset 0: ignored
     /// until then, or it would overwrite the place to go back to.
     scroll_hold: Option<std::time::Instant>,
@@ -404,7 +411,7 @@ struct App {
     ui_reveal_key: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 enum Section {
     /// The home page: my groups and groups to discover.
     #[default]
@@ -420,6 +427,8 @@ enum Section {
     Profile,
     /// A saved note or article in the reading view.
     Reader,
+    /// Search everything: people, notes, groups, messages.
+    Search,
     /// Geek mode: live logs and a command line.
     Console,
 }
@@ -473,6 +482,10 @@ enum Menu {
     Chat(Box<Event>),
     /// Switching between saved accounts.
     Accounts,
+    /// Microphone and speakers.
+    Audio,
+    /// How texts are read: background, red light, size, serif.
+    Reading,
     /// A group in the rail or on a card.
     Group(GroupRef),
     /// What can be attached to a message (true = the thread reply).
@@ -517,6 +530,8 @@ enum ScrollSpot {
     Feed(feed::Tab),
     Profile(PublicKey),
     Chat,
+    /// Pages with one list of their own (search, live, music, ...).
+    Page(Section),
 }
 
 /// The zap dialog (a profile's lightning address): amount, comment, status.
@@ -861,6 +876,7 @@ enum Message {
     WindowFocus(bool),
     Ui(ui::UiMsg),
     People(people::PeopleMsg),
+    Search(search::SearchMsg),
     Network(network_ui::NetMsg),
     Tray(tray::TrayEvent),
     WindowOpened(iced::window::Id),
@@ -913,7 +929,6 @@ impl App {
         anim::set_enabled(!settings.animations_off);
         style::set_look(settings.theme.as_deref().unwrap_or("fujin"));
         let mut app = App {
-            theme: Some(style::theme()),
             window_size: iced::Size::new(1280.0, 800.0),
             screen: std::cell::Cell::new(iced::Size::ZERO),
             settings,
@@ -921,6 +936,7 @@ impl App {
             started_at: Timestamp::now().as_secs(),
             ..App::default()
         };
+        app.apply_reading();
         app.accounts = store::load_accounts();
         // Accounts of older versions carry no public key yet.
         let mut changed = false;
@@ -1109,6 +1125,16 @@ impl App {
     }
 
     /// Back to a clean app (no account), keeping settings, window and the account list.
+    /// Puts the reading options into effect: background of the whole app, red
+    /// light, size and shape of texts.
+    fn apply_reading(&mut self) {
+        let r = &self.settings.reader;
+        style::set_reading(&r.mode);
+        style::set_text(r.size, r.serif, r.wide);
+        red::set((r.mode == "red").then_some(r.red_level));
+        self.theme = Some(style::theme());
+    }
+
     fn reset_app(&mut self) {
         player::stop();
         // The status belongs to the account (kept in account_status since it
@@ -1577,7 +1603,7 @@ impl App {
                         || (m.file.is_none() && m.emoji.is_empty() && dm_route::emoji_only(&m.text).is_some())
                 })
             }),
-            Section::Home | Section::Notifications | Section::Live | Section::Music | Section::Profile | Section::Reader | Section::Console => false,
+            Section::Home | Section::Notifications | Section::Live | Section::Music | Section::Profile | Section::Search | Section::Reader | Section::Console => false,
             Section::Feed => {
                 let shown = self.feeds.get(&self.feed_tab).map(|f| f.shown.iter().take(60).collect::<Vec<_>>()).unwrap_or_default();
                 shown.into_iter().chain(self.thread_ids.iter()).filter_map(|id| self.notes.get(id)).any(|e| {
@@ -1722,7 +1748,7 @@ impl App {
 
     /// The composer of the open section and its widget id.
     fn active_composer(&mut self) -> (&mut draft::Draft, &'static str) {
-        if self.in_thread && self.section == Section::Feed && self.thread_root.is_some() {
+        if self.in_thread && matches!(self.section, Section::Feed | Section::Profile | Section::Search) && self.thread_root.is_some() {
             return (&mut self.thread_composer, "thread_composer");
         }
         match self.section {
@@ -1944,6 +1970,11 @@ impl App {
                 shown.extend(self.thread_ids.iter().copied());
                 shown.extend(self.thread_root);
             }
+            Section::Search => {
+                shown.extend(self.search.notes.iter().take(80).copied());
+                shown.extend(self.thread_ids.iter().copied());
+                shown.extend(self.thread_root);
+            }
             _ => return Task::none(),
         }
         for id in shown {
@@ -2052,8 +2083,8 @@ impl App {
     }
 
     /// What page is shown: a change means a list may have to be scrolled back.
-    fn page_key(&self) -> (Section, feed::Tab, Option<GroupRef>, Option<PublicKey>, bool) {
-        (self.section, self.feed_tab, self.group.clone(), self.media.profile, self.overlay.is_some())
+    fn page_key(&self) -> (Section, feed::Tab, Option<GroupRef>, Option<PublicKey>, Option<EventId>, bool) {
+        (self.section, self.feed_tab, self.group.clone(), self.media.profile, self.media.reading, self.overlay.is_some())
     }
 
     /// Scrolls the list on screen back to where it was left.
@@ -2073,11 +2104,22 @@ impl App {
                 };
                 iced::widget::operation::scroll_to("profile_scroll", AbsoluteOffset { x: 0.0, y })
             }
+            // No group open: the home page is shown.
+            Section::Groups if self.group.is_none() => {
+                let y = self.page_offsets.get(&Section::Home).copied().unwrap_or(0.0);
+                iced::widget::operation::scroll_to(PAGE_SCROLL, AbsoluteOffset { x: 0.0, y })
+            }
             Section::Groups => match self.group.as_ref().and_then(|g| self.chat_offsets.get(g)) {
                 Some(&y) if y > 0.0 => iced::widget::operation::scroll_to("chat_scroll", AbsoluteOffset { x: 0.0, y }),
                 _ => Task::none(),
             },
-            _ => Task::none(),
+            // iced hands the old page's position to the new one (same place in
+            // the widget tree), so these go to their own, or to the top.
+            Section::Reader => iced::widget::operation::snap_to("reader_scroll", scrollable::RelativeOffset { x: 0.0, y: self.media.reader_y }),
+            section => {
+                let y = self.page_offsets.get(&section).copied().unwrap_or(0.0);
+                iced::widget::operation::scroll_to(PAGE_SCROLL, AbsoluteOffset { x: 0.0, y })
+            }
         }
     }
 
@@ -2894,7 +2936,7 @@ impl App {
             Message::ClosePicker => self.picker = None,
             Message::Escape => {
                 if self.menu.is_some() {
-                    self.menu = None;
+                    return self.update(Message::CloseMenu);
                 } else if self.media.fullscreen {
                     return self.update(Message::Media(media_ui::MediaMsg::ToggleFullscreen));
                 } else if matches!(self.overlay, Some(Overlay::IncomingCall)) {
@@ -2945,6 +2987,9 @@ impl App {
                     self.feed_offsets.insert(tab, y);
                 }
                 ScrollSpot::Profile(pk) => self.profile_offset = Some((pk, y)),
+                ScrollSpot::Page(section) => {
+                    self.page_offsets.insert(section, y);
+                }
                 ScrollSpot::Chat => {
                     if let Some(g) = self.group.clone() {
                         self.chat_offsets.insert(g, y);
@@ -3131,6 +3176,9 @@ impl App {
                 let msg = match code {
                     Code::KeyK if mods.command() => Some(Message::Ui(ui::UiMsg::Switcher)),
                     Code::Slash if mods.command() => Some(Message::Ui(ui::UiMsg::Shortcuts)),
+                    Code::KeyF if mods.command() && (mods.shift() || !(self.section == Section::Groups && self.group.is_some())) => Some(Message::Search(search::SearchMsg::Show)),
+                    Code::KeyB if mods.command() && !mods.shift() => Some(Message::Ui(ui::UiMsg::ToggleSide)),
+                    Code::KeyR if mods.command() && mods.shift() => Some(Message::Media(media_ui::MediaMsg::Reader(media_ui::ReaderEdit::Red(self.settings.reader.mode != "red")))),
                     Code::KeyF if mods.command() && self.section == Section::Groups && self.group.is_some() => Some(Message::Ui(ui::UiMsg::Search(Some(String::new())))),
                     Code::ArrowUp if mods.alt() => Some(Message::Ui(ui::UiMsg::StepGroup(-1))),
                     Code::ArrowDown if mods.alt() => Some(Message::Ui(ui::UiMsg::StepGroup(1))),
@@ -3723,6 +3771,11 @@ impl App {
                 Err(e) => self.dm_error = Some(e),
             },
             Message::FeedTab(tab) => {
+                // The tab that is open already: back to the top.
+                if self.section == Section::Feed && self.feed_tab == tab {
+                    self.feed_offsets.remove(&tab);
+                    return Task::batch([self.start_feed(tab), iced::widget::operation::snap_to("feed", scrollable::RelativeOffset::START)]);
+                }
                 self.leave_dm();
                 self.section = Section::Feed;
                 self.feed_tab = tab;
@@ -3865,9 +3918,20 @@ impl App {
                     self.want(*p);
                 }
                 self.picker = None;
+                let audio = matches!(menu, Menu::Audio);
                 self.menu = Some((menu, cursor::last()));
+                // A headset plugged in a minute ago is in the list.
+                if audio {
+                    return self.update_call(call_ui::CallMsg::RefreshDevices);
+                }
             }
-            Message::CloseMenu => self.menu = None,
+            Message::CloseMenu => {
+                let audio = matches!(self.menu, Some((Menu::Audio, _)));
+                self.menu = None;
+                if audio && self.call.mic_test {
+                    return self.update_call(call_ui::CallMsg::MicTest(false));
+                }
+            }
             Message::ToggleEnter => {
                 self.settings.enter_newline = !self.settings.enter_newline;
                 draft::set_enter_sends(!self.settings.enter_newline);
@@ -3909,8 +3973,9 @@ impl App {
                     self.want_image(Fit::Square, &url);
                 }
                 // Just above the footer, at its left edge (it flips up there anyway).
-                self.menu = Some((Menu::Accounts, iced::Point::new(80.0, self.layout_height() - 64.0)));
+                self.menu = Some((Menu::Accounts, iced::Point::new(FOOT_MENU_X, self.layout_height() - 64.0)));
             }
+            Message::Search(m) => return self.update_search(m),
             Message::CopyNote(id) => {
                 let Some(event) = self.notes.get(&id) else { return Task::none() };
                 let event = feed::reposted(event).unwrap_or_else(|| event.clone());
@@ -4179,7 +4244,12 @@ impl App {
             }
             Message::SetTheme(id) => {
                 style::set_look(id);
-                self.theme = Some(style::theme());
+                // Choosing a theme means seeing it: a reading background ends.
+                if self.settings.reader.mode != "red" {
+                    self.settings.reader.mode = "app".into();
+                }
+                self.settings.reader.before = "app".into();
+                self.apply_reading();
                 self.settings.theme = Some(id.to_string());
                 store::save_settings(&self.settings);
             }
@@ -4644,13 +4714,13 @@ impl App {
         // Always a stack, toast or not: a different root would throw away the
         // state of everything below (scroll positions, focus).
         let toast: Element<'_, Message> = match label {
-            Some(label) => container(anim::appear(container(text(label).font(style::MANROPE_BOLD).size(14)).padding([8, 16]).style(style::dialog), self.anim_toast, anim::Kind::Drop))
+            Some(label) => container(anim::appear(container(icons::labelled_bold(label, 14.0)).padding([8, 16]).style(style::dialog), self.anim_toast, anim::Kind::Drop))
                 .center_x(Length::Fill)
                 .padding(iced::Padding { top: 18.0, ..iced::Padding::ZERO })
                 .into(),
             None => space().width(0).height(0).into(),
         };
-        iced::widget::stack![page, toast].into()
+        red::light(iced::widget::stack![page, toast])
     }
 
     fn view_page(&self) -> Element<'_, Message> {
@@ -4681,12 +4751,12 @@ impl App {
             Section::Notifications => row![self.view_rail(), self.view_notif_side(), self.view_notifications()],
             Section::Live => row![self.view_rail(), self.view_home_side(), self.view_live()],
             Section::Music => row![self.view_rail(), self.view_home_side(), self.view_music()],
-            Section::Profile => {
+            Section::Profile | Section::Search => {
                 // A thread opened from a profile opens beside it (as in the feed).
                 let narrow = self.layout_width() < 1150.0;
                 let mut r = row![self.view_rail()];
                 r = r.push(if narrow && self.thread_root.is_some() { space().width(0).into() } else { self.view_home_side() });
-                r = r.push(self.view_profile());
+                r = r.push(if self.section == Section::Search { self.view_search() } else { self.view_profile() });
                 if self.thread_root.is_some() {
                     r = r.push(media_ui::splitter(self.media.thread_resizing, Message::Media(media_ui::MediaMsg::ThreadResizeStart))).push(self.view_thread());
                 }
@@ -4746,7 +4816,8 @@ impl App {
         // Floating: the right-click menu, or the emoji list for a reaction.
         let popup: Option<(Element<'_, Message>, iced::Point, f32, f32, Message)> = if let Some((menu, at)) = &self.menu {
             let (card, h) = self.view_menu(menu);
-            Some((card, *at, MENU_WIDTH, h, Message::CloseMenu))
+            let w = if matches!(menu, Menu::Reading) { READING_MENU_WIDTH } else { MENU_WIDTH };
+            Some((card, *at, w, h, Message::CloseMenu))
         } else if let Some(p @ Picker::Like(_)) = &self.picker {
             Some((container(self.view_picker(p)).width(360).style(style::dialog).into(), self.picker_at, 360.0, 300.0, Message::ClosePicker))
         } else {
@@ -4756,7 +4827,7 @@ impl App {
         // Kept inside the window: flipped left / up near the edges.
         let (max_x, max_y) = (self.layout_width(), self.layout_height());
         let x = if at.x + w > max_x - 4.0 { (at.x - w).max(4.0) } else { at.x };
-        let y = if matches!(self.menu, Some((Menu::Attach(_), _))) {
+        let y = if matches!(self.menu, Some((Menu::Attach(_) | Menu::Reading, _))) {
             // 📎 sits low in a composer: the menu opens right above the button.
             if at.y - h - 10.0 >= 4.0 { at.y - h - 10.0 } else { (at.y + 14.0).min((max_y - h - 4.0).max(4.0)) }
         } else if at.y + h > max_y - 4.0 {
@@ -4767,12 +4838,12 @@ impl App {
         let catcher = mouse_area(container(space()).width(Length::Fill).height(Length::Fill)).on_press(close.clone()).on_right_press(close);
         // The account menu sits right on top of my name in the sidebar (as in
         // Nostrord): anchored to the bottom, whatever its height.
-        if matches!(self.menu, Some((Menu::Accounts, _))) {
+        if matches!(self.menu, Some((Menu::Accounts | Menu::Audio, _))) {
             let anchored = container(anim::appear(iced::widget::opaque(card), self.anim_menu, anim::Kind::Pop))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_bottom(Length::Fill)
-                .padding(iced::Padding { left: 80.0, bottom: 58.0, ..iced::Padding::ZERO });
+                .padding(iced::Padding { left: FOOT_MENU_X, bottom: 58.0, ..iced::Padding::ZERO });
             return iced::widget::stack![page, catcher, anchored].into();
         }
         iced::widget::stack![page, catcher, iced::widget::pin(anim::appear(iced::widget::opaque(card), self.anim_menu, anim::Kind::Pop)).x(x).y(y)].into()
@@ -4783,7 +4854,7 @@ impl App {
         let mut items: Vec<Element<'a, Message>> = Vec::new();
         let mut extra = 0.0;
         let entry = |label: String, msg: Option<Message>| -> Element<'a, Message> {
-            button(text(label).size(13))
+            button(icons::labelled(label, 13.0))
                 .width(Length::Fill)
                 .padding([6, 12])
                 .style(style::row(false))
@@ -4816,6 +4887,8 @@ impl App {
             items.push(entry(format!("🌐 {}", tr("Open in browser", "Im Browser öffnen")), Some(Message::OpenLink(format!("https://njump.me/{npub}")))));
         };
         match menu {
+            Menu::Audio => return (self.view_audio_menu(), 0.0),
+            Menu::Reading => return (self.view_reading_menu(), READING_MENU_HEIGHT),
             Menu::User(pubkey) => {
                 items.push(heading(self.name(pubkey)));
                 user_items(&mut items, *pubkey);
@@ -4826,7 +4899,7 @@ impl App {
                 if !article {
                     items.push(entry(format!("💬 {}", tr("Open thread", "Thread öffnen")), Some(Message::OpenThread(id))));
                 }
-                items.push(entry(format!("⤢ {}", if article { tr("Read article", "Artikel lesen") } else { tr("Show big", "Groß anzeigen") }), Some(Message::OpenReader(id, false))));
+                items.push(entry(format!("⤢ {}", if article { tr("Read article", "Artikel lesen") } else { tr("Show big", "Groß anzeigen") }), Some(if article { Message::Media(media_ui::MediaMsg::Read(id)) } else { Message::OpenReader(id, false) })));
                 items.push(entry(format!("📋 {}", tr("Copy text", "Text kopieren")), Some(Message::CopyNote(id))));
                 items.push(entry(format!("🌐 {}", tr("Translate", "Übersetzen")), Some(Message::Translate(id, self.plain_text(&note.content)))));
                 items.push(entry(format!("✂ {}", tr("Select text…", "Text markieren …")), Some(Message::OpenReader(id, true))));
@@ -4920,7 +4993,7 @@ impl App {
                                     .size(13)
                                     .padding(6)
                                     .style(style::input),
-                                button(text("✓").size(13)).padding([5, 9]).style(style::ghost_box).on_press(Message::Media(media_ui::MediaMsg::SaveStatus)),
+                                button(icons::line(Line::Check, 15.0)).padding([5, 9]).style(style::ghost_box).on_press(Message::Media(media_ui::MediaMsg::SaveStatus)),
                             ]
                             .spacing(4)
                             .align_y(Alignment::Center),
@@ -4969,7 +5042,7 @@ impl App {
                 text(time_label(note.created_at)).size(12).color(style::muted()),
             ]
             .width(Length::Fill),
-            button(text("✕").size(14)).style(style::ghost).on_press(Message::CloseOverlay),
+            button(icons::line(Line::Close, 16.0)).style(style::ghost).on_press(Message::CloseOverlay),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -4993,7 +5066,8 @@ impl App {
             );
             col = col.push(settings_hint(tr("Mark text with the mouse, copy with Ctrl+C.", "Text mit der Maus markieren, kopieren mit Strg+C.")));
         } else if let Some(md) = self.reader_md.as_ref().filter(|_| article) {
-            let settings = iced::widget::markdown::Settings::with_text_size(16, self.theme());
+            let mut settings = iced::widget::markdown::Settings::with_text_size(style::read_px(16.0), self.theme());
+            settings.style.font = style::read_font();
             col = col.push(iced::widget::markdown::view(md.items(), settings).map(Message::OpenLink));
         } else {
             let (rest, pictures) = media::split_pictures(&note.content);
@@ -5013,8 +5087,8 @@ impl App {
             }
         }
         let mut actions = row![
-            button(text(format!("📋 {}", tr("Copy text", "Text kopieren"))).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::CopyNote(id)),
-            button(text(if select { format!("👁 {}", tr("Normal view", "Normale Ansicht")) } else { format!("✂ {}", tr("Select text", "Text markieren")) }).size(13))
+            button(icons::labelled(format!("📋 {}", tr("Copy text", "Text kopieren")), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::CopyNote(id)),
+            button(icons::labelled(if select { format!("👁 {}", tr("Normal view", "Normale Ansicht")) } else { format!("✂ {}", tr("Select text", "Text markieren")) }, 13.0))
                 .padding([6, 12])
                 .style(style::row(select))
                 .on_press(Message::OpenReader(id, !select)),
@@ -5022,16 +5096,16 @@ impl App {
         .spacing(6);
         if !article {
             actions = actions.push(
-                button(text(format!("💬 {}", tr("Thread", "Thread"))).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::MenuPick(Box::new(Message::OpenThreadFromReader(id)))),
+                button(icons::labelled(format!("💬 {}", tr("Thread", "Thread")), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::MenuPick(Box::new(Message::OpenThreadFromReader(id)))),
             );
         }
         if self.can_sign() {
             actions = actions.push(match self.my_reactions.get(&id) {
-                Some((_, glyph)) => button(row![self.reaction_face(note, glyph, 14.0), text(tr("✓ take back", "✓ zurücknehmen")).size(13)].spacing(4).align_y(Alignment::Center))
+                Some((_, glyph)) => button(row![self.reaction_face(note, glyph, 14.0), icons::labelled(tr("✓ take back", "✓ zurücknehmen"), 13.0)].spacing(4).align_y(Alignment::Center))
                     .padding([6, 12])
                     .style(style::row(true))
                     .on_press(Message::Unlike(id)),
-                None => button(text(format!("💜 {}", tr("React…", "Reagieren …"))).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::Like(Box::new(note.clone()))),
+                None => button(icons::labelled(format!("💜 {}", tr("React…", "Reagieren …")), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Like(Box::new(note.clone()))),
             });
         }
         col = col.push(actions);
@@ -5219,7 +5293,22 @@ impl App {
         .padding([4, 8])
         .style(style::row(open))
         .on_press(if open { Message::CloseMenu } else { Message::OpenAccountMenu });
-        let gear = button(text("⚙").size(16).color(style::muted()))
+        let sound_open = matches!(self.menu, Some((Menu::Audio, _)));
+        let sound = button(icons::line_in(Line::Sound, 18.0, style::muted()))
+            .padding([8, 7])
+            .style(style::row(sound_open))
+            .on_press(if sound_open { Message::CloseMenu } else { Message::Context(Menu::Audio) });
+        let sound: Element<'_, Message> = if sound_open {
+            sound.into()
+        } else {
+            iced::widget::tooltip(
+                sound,
+                container(text(tr("Microphone and speakers", "Mikrofon und Lautsprecher")).size(12)).padding(6).style(style::card),
+                iced::widget::tooltip::Position::Top,
+            )
+            .into()
+        };
+        let gear = button(icons::line_in(Line::Settings, 18.0, style::muted()))
             .padding([8, 8])
             .style(style::row(matches!(self.overlay, Some(Overlay::Settings(_)))))
             .on_press(Message::OpenSettings);
@@ -5228,7 +5317,7 @@ impl App {
         } else {
             iced::widget::tooltip(gear, container(text(tr("Settings", "Einstellungen")).size(12)).padding(6).style(style::card), iced::widget::tooltip::Position::Top).into()
         };
-        container(row![main, gear].spacing(2).align_y(Alignment::Center)).padding(8).style(style::fill(style::rail())).into()
+        container(row![main, sound, gear].spacing(1).align_y(Alignment::Center)).padding(8).style(style::fill(style::rail())).into()
     }
 
     fn view_chat(&self) -> Element<'_, Message> {
@@ -5255,7 +5344,7 @@ impl App {
         if self.refused.contains(group) && chat.is_empty() {
             list = list.push(text(tr("This group is private: only members can read it.", "Diese Gruppe ist privat: nur Mitglieder können mitlesen.")).color(style::muted()));
         } else if self.chat_loading && chat.is_empty() {
-            list = list.push(text(tr("Loading messages…", "Nachrichten werden geladen …")).color(style::muted()));
+            list = list.push(mascot::loading(tr("Loading messages…", "Nachrichten werden geladen …")));
         } else if chat.is_empty() {
             list = list.push(text(tr("No messages yet. Say hello!", "Noch keine Nachrichten. Sag hallo!")).color(style::muted()));
         }
@@ -5307,7 +5396,7 @@ impl App {
             }
             list = list.push(self.system_line(s));
         }
-        let messages = kinetic::kinetic(
+        let messages = kinetic::chat(
             vscroll(list).id("chat_scroll").anchor_bottom().on_scroll(|v| Message::Scrolled(ScrollSpot::Chat, v.absolute_offset().y)).height(Length::Fill).width(Length::Fill),
         );
 
@@ -5322,8 +5411,8 @@ impl App {
         };
         let reply: Element<'_, Message> = match &self.reply_to {
             Some(parent) => row![
-                text(format!("↪ {} {}", tr("Replying to", "Antwort an"), self.name(&parent.pubkey))).size(13).color(style::muted()).width(Length::Fill),
-                button(text("✕").size(13)).style(style::ghost).on_press(Message::CancelReply),
+                icons::labelled_in(format!("↪ {} {}", tr("Replying to", "Antwort an"), self.name(&parent.pubkey)), 13.0, style::muted()).width(Length::Fill),
+                button(icons::line(Line::Close, 15.0)).style(style::ghost).on_press(Message::CancelReply),
             ]
             .align_y(Alignment::Center)
             .into(),
@@ -5346,7 +5435,7 @@ impl App {
         if self.can_sign() {
             let open = matches!(self.picker, Some(Picker::Composer));
             compose_row = compose_row.push(
-                button(text("😊").size(18))
+                button(icons::line(Line::Reactions, 21.0))
                     .padding([8, 10])
                     .style(style::row(open))
                     .on_press(if open { Message::ClosePicker } else { Message::OpenPicker(Picker::Composer) }),
@@ -5365,9 +5454,10 @@ impl App {
         let hovered = self.hovered == Some(event.id);
         let group = self.group.clone();
         // Discord-like tool bar, floating at the top right while hovering.
-        let tool = |glyph: String, tip: &'static str, msg: Message| -> Element<'a, Message> {
-            ui::tip_below(button(text(glyph).size(14)).padding([3, 7]).style(style::row(false)).on_press(msg).into(), tip.to_string())
+        let tool = |face: Element<'a, Message>, tip: &'static str, msg: Message| -> Element<'a, Message> {
+            ui::tip_below(button(face).padding([3, 7]).style(style::row(false)).on_press(msg).into(), tip.to_string())
         };
+        let line = |i: Line| -> Element<'a, Message> { icons::line(i, 17.0) };
         let mut tools = row![].spacing(1).align_y(Alignment::Center);
         if self.can_sign() {
             let mut quick: Vec<String> = self.settings.recent_reactions.iter().take(3).cloned().collect();
@@ -5378,27 +5468,27 @@ impl App {
             }
             for q in quick {
                 let custom = self.reaction_emoji.get(&q).cloned();
-                tools = tools.push(tool(q.clone(), tr("React", "Reagieren"), Message::React(Box::new(event.clone()), q, custom)));
+                tools = tools.push(tool(text(q.clone()).size(14).into(), tr("React", "Reagieren"), Message::React(Box::new(event.clone()), q, custom)));
             }
-            tools = tools.push(tool("😊".into(), tr("Add reaction", "Reaktion hinzufügen"), Message::OpenPicker(Picker::React(Box::new(event.clone())))));
-            tools = tools.push(tool("↩".into(), tr("Reply", "Antworten"), Message::Reply(Box::new(event.clone()))));
+            tools = tools.push(tool(line(Line::Reactions), tr("Add reaction", "Reaktion hinzufügen"), Message::OpenPicker(Picker::React(Box::new(event.clone())))));
+            tools = tools.push(tool(line(Line::Reply), tr("Reply", "Antworten"), Message::Reply(Box::new(event.clone()))));
         }
-        tools = tools.push(tool("📋".into(), tr("Copy text", "Text kopieren"), Message::CopyText(self.plain_text(&groups::chat_text(event)))));
-        tools = tools.push(tool("🌐".into(), tr("Translate", "Übersetzen"), Message::Translate(event.id, self.plain_text(&groups::chat_text(event)))));
+        tools = tools.push(tool(line(Line::Copy), tr("Copy text", "Text kopieren"), Message::CopyText(self.plain_text(&groups::chat_text(event)))));
+        tools = tools.push(tool(line(Line::Language), tr("Translate", "Übersetzen"), Message::Translate(event.id, self.plain_text(&groups::chat_text(event)))));
         if let Some(g) = &group {
             let nevent = Nip19Event::new(event.id).author(event.pubkey).kind(event.kind).relays([RelayUrl::parse(&g.relay).ok()].into_iter().flatten()).to_bech32().unwrap_or_default();
-            tools = tools.push(tool("🔗".into(), tr("Copy message link", "Nachrichtenlink kopieren"), Message::CopyText(format!("nostr:{nevent}"))));
+            tools = tools.push(tool(line(Line::Link), tr("Copy message link", "Nachrichtenlink kopieren"), Message::CopyText(format!("nostr:{nevent}"))));
         }
         if self.can_sign() {
             let saved = self.ui.bookmark_ids.contains(&event.id);
-            tools = tools.push(tool(if saved { "🔖".into() } else { "📑".into() }, if saved { tr("Remove from saved", "Aus Gespeichert entfernen") } else { tr("Save", "Speichern") }, Message::Ui(ui::UiMsg::ToggleBookmark(event.id))));
+            tools = tools.push(tool(if saved { icons::line_in(Line::Bookmark, 17.0, style::lilac()) } else { line(Line::Bookmark) }, if saved { tr("Remove from saved", "Aus Gespeichert entfernen") } else { tr("Save", "Speichern") }, Message::Ui(ui::UiMsg::ToggleBookmark(event.id))));
             let admin = group.as_ref().is_some_and(|g| self.is_admin(g));
             if admin || Some(event.pubkey) == self.me() {
-                let label = if self.confirm_delete == Some(event.id) { tr("Delete?", "Löschen?").to_string() } else { "🗑".to_string() };
-                tools = tools.push(tool(label, tr("Delete (click twice)", "Löschen (zweimal klicken)"), Message::DeleteMessage(Box::new(event.clone()))));
+                let face = if self.confirm_delete == Some(event.id) { text(tr("Delete?", "Löschen?")).size(13).color(style::danger()).into() } else { line(Line::Trash) };
+                tools = tools.push(tool(face, tr("Delete (click twice)", "Löschen (zweimal klicken)"), Message::DeleteMessage(Box::new(event.clone()))));
             }
         }
-        tools = tools.push(tool("⋯".into(), tr("More", "Mehr"), Message::Context(Menu::Chat(Box::new(event.clone())))));
+        tools = tools.push(tool(text("⋯").size(14).into(), tr("More", "Mehr"), Message::Context(Menu::Chat(Box::new(event.clone())))));
         if !grouped {
             let author = mouse_area(text(name.clone()).font(style::MANROPE_BOLD).color(style::person_color(&event.pubkey.to_bytes())))
                 .on_press(Message::OpenUser(event.pubkey))
@@ -5570,10 +5660,10 @@ impl App {
     /// Text with custom emoji as pictures and mentions as clickable names.
     fn rich_body<'a>(&self, body: &str, emoji: &[(&str, &str)]) -> Element<'a, Message> {
         let pieces = compose::pieces(body, emoji);
-        let formatted = body.contains("**") || body.contains('`') || body.contains("~~") || body.contains("||") || body.lines().any(|l| l.starts_with("> ")) || body.contains('*') || body.contains('_');
+        let formatted = body.contains("**") || body.contains('`') || body.contains("~~") || body.contains("||") || body.lines().any(|l| l.starts_with("> ")) || body.contains('*') || body.contains('_') || body.split_whitespace().any(|w| compose::hashtag(w).is_some());
         if pieces.iter().all(|p| matches!(p, Piece::Text(_))) && !body.contains("https://") && !body.contains("http://") && !formatted {
             // Long links have no spaces: break inside a word when it does not fit.
-            return text(body.to_string()).size(15).wrapping(text::Wrapping::WordOrGlyph).into();
+            return text(body.to_string()).size(style::read_px(15.0)).font(style::read_font()).line_height(style::read_line()).wrapping(text::Wrapping::WordOrGlyph).into();
         }
         // Only emoji (and spaces): show them big, as chat apps do.
         let only_emoji = pieces.iter().all(|p| match p {
@@ -5599,11 +5689,11 @@ impl App {
                         let tip = container(text(format!(":{code}:")).size(12)).padding(6).style(style::card);
                         iced::widget::tooltip(emoji_image(handle, emoji_size), tip, iced::widget::tooltip::Position::Top).into()
                     }
-                    None => text(format!(":{code}:")).size(15).color(style::muted()).into(),
+                    None => text(format!(":{code}:")).size(style::read_px(15.0)).color(style::muted()).into(),
                 }),
                 Piece::Mention(pubkey) => {
                     let mine = self.me() == Some(pubkey);
-                    let label = text(format!("@{} ", self.name(&pubkey))).size(15).font(style::MANROPE_BOLD);
+                    let label = text(format!("@{} ", self.name(&pubkey))).size(style::read_px(15.0)).font(style::MANROPE_BOLD);
                     let label = label.color(if mine { style::pink() } else { style::lilac() });
                     line.push(
                         mouse_area(label)
@@ -5631,7 +5721,7 @@ impl App {
                             let bare = word.trim().trim_end_matches([',', ')', '.', '!', '?']);
                             if bare.starts_with("https://") || bare.starts_with("http://") {
                                 // Links open in the browser.
-                                let link = text(word.to_string()).size(15).color(style::lilac()).wrapping(text::Wrapping::WordOrGlyph);
+                                let link = text(word.to_string()).size(style::read_px(15.0)).color(style::lilac()).wrapping(text::Wrapping::WordOrGlyph);
                                 line.push(
                                     mouse_area(link)
                                         .on_press(Message::OpenLink(bare.to_string()))
@@ -5639,12 +5729,18 @@ impl App {
                                         .interaction(iced::mouse::Interaction::Pointer)
                                         .into(),
                                 );
+                            } else if let Some(tag) = compose::hashtag(word).filter(|_| !fmt.any()) {
+                                // A hashtag opens the search for it.
+                                let label = text(word.to_string()).size(style::read_px(15.0)).font(style::read_font()).line_height(style::read_line()).color(style::lilac());
+                                line.push(
+                                    mouse_area(label).on_press(Message::Search(search::SearchMsg::For(format!("#{tag}")))).interaction(iced::mouse::Interaction::Pointer).into(),
+                                );
                             } else if fmt.any() || word.contains(['*', '`', '~', '_', '|']) {
                                 for (seg, f) in compose::format_word(word, &mut fmt) {
                                     line.push(styled_text(seg, f));
                                 }
                             } else {
-                                line.push(text(word.to_string()).size(15).wrapping(text::Wrapping::WordOrGlyph).into());
+                                line.push(text(word.to_string()).size(style::read_px(15.0)).font(style::read_font()).line_height(style::read_line()).wrapping(text::Wrapping::WordOrGlyph).into());
                             }
                         }
                     }
@@ -5671,7 +5767,7 @@ impl App {
         col = col.push(
             row![
                 text(heading).font(style::MANROPE_BOLD).size(13).width(Length::Fill),
-                button(text("✕").size(13)).style(style::ghost).on_press(Message::ClosePicker),
+                button(icons::line(Line::Close, 15.0)).style(style::ghost).on_press(Message::ClosePicker),
             ]
             .align_y(Alignment::Center),
         );
@@ -5685,7 +5781,7 @@ impl App {
                 PickerTab::MyGifs => {
                     // Your own GIF file: uploaded without your account, optionally shared publicly (kind 1063).
                     let mut add = row![
-                        button(text(if self.gif_adding { tr("Uploading…", "Lädt hoch …") } else { tr("＋ Add a GIF file", "＋ GIF-Datei hinzufügen") }).size(12))
+                        button(icons::labelled(if self.gif_adding { tr("Uploading…", "Lädt hoch …") } else { tr("＋ Add a GIF file", "＋ GIF-Datei hinzufügen") }, 12.0))
                             .padding([4, 10])
                             .style(style::ghost_box)
                             .on_press_maybe((!self.gif_adding).then_some(Message::AddOwnGif)),
@@ -5727,7 +5823,7 @@ impl App {
                             .style(style::input),
                     );
                     if self.gif_searching {
-                        col = col.push(text(tr("Searching…", "Sucht …")).size(12).color(style::muted()));
+                        col = col.push(mascot::loading_small(tr("Searching…", "Sucht …")));
                     }
                     let hits: Vec<(String, String)> = self.gif_results.iter().map(|h| (h.url.clone(), h.thumb.clone().unwrap_or_else(|| h.url.clone()))).collect();
                     col = col.push(self.gif_grid(hits));
@@ -5814,12 +5910,12 @@ impl App {
         let label = |l: &'a str| -> Element<'a, Message> { text(l).size(11).font(style::MANROPE_BOLD).color(style::muted()).into() };
         let head = row![
             column![
-                text(format!("⚡ {} {}", tr("Zap", "Zap"), if form.name.is_empty() { "…".to_string() } else { form.name.clone() })).font(style::MANROPE_BOLD).size(20),
-                form.lud16.clone().map(|ln| text(format!("⚡ {ln}")).size(12).color(style::muted()))
+                icons::labelled_bold(format!("⚡ {} {}", tr("Zap", "Zap"), if form.name.is_empty() { "…".to_string() } else { form.name.clone() }), 20.0),
+                form.lud16.clone().map(|ln| icons::labelled_in(format!("⚡ {ln}"), 12.0, style::muted()))
             ]
             .spacing(4)
             .width(Length::Fill),
-            button(text("✕").size(14)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
+            button(icons::line(Line::Close, 16.0)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -6014,7 +6110,7 @@ impl App {
         col = col.push(
             row![
                 column![text(title).font(style::MANROPE_BOLD).size(20), text(sub).size(13).color(style::muted())].spacing(4).width(Length::Fill),
-                button(text("✕").size(14)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
+                button(icons::line(Line::Close, 16.0)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
             ]
             .align_y(Alignment::Start),
         );
@@ -6025,7 +6121,7 @@ impl App {
         col = col.push(
             row![
                 preview,
-                button(text(if busy { tr("Uploading…", "Lädt hoch …") } else { tr("⬆ Change photo", "⬆ Foto ändern") }).size(13).font(style::MANROPE_BOLD))
+                button(icons::labelled_bold(if busy { tr("Uploading…", "Lädt hoch …") } else { tr("⬆ Change photo", "⬆ Foto ändern") }, 13.0))
                     .padding([8, 14])
                     .style(style::ghost_box)
                     .on_press_maybe((!busy).then_some(Message::ChooseFile(Field::Picture))),
@@ -6056,7 +6152,7 @@ impl App {
         let flag = |icon: &'a str, t: &'a str, hint: &'a str, on: bool, f: GroupField| -> Element<'a, Message> {
             container(
                 row![
-                    text(icon).size(16),
+                    icons::labelled(icon, 16.0),
                     column![text(t).size(14), text(hint).size(12).color(style::muted())].spacing(1).width(Length::Fill),
                     iced::widget::toggler(on).on_toggle_maybe((!busy).then_some(move |v| Message::GroupFormToggle(f, v))),
                 ]
@@ -6225,7 +6321,7 @@ impl App {
             column![
                 picker,
                 row![
-                    button(text("😊").size(18)).padding([8, 10]).style(style::row(open)).on_press(if open { Message::ClosePicker } else { Message::OpenPicker(Picker::Composer) }),
+                    button(icons::line(Line::Reactions, 21.0)).padding([8, 10]).style(style::row(open)).on_press(if open { Message::ClosePicker } else { Message::OpenPicker(Picker::Composer) }),
                     self.attach_button(),
                     input,
                     draft::enter_switch(Message::ToggleEnter),
@@ -6249,7 +6345,7 @@ impl App {
         let pending = state.map(|s| s.pending.len()).unwrap_or(0);
         let pill: Element<'_, Message> = if pending > 0 {
             container(
-                button(text(format!("▲ {pending} {}", tr("new", "neue"))).size(13).font(style::MANROPE_BOLD))
+                button(icons::labelled_bold(format!("▲ {pending} {}", tr("new", "neue")), 13.0))
                     .padding([6, 14])
                     .style(style::pill)
                     .on_press(Message::ShowPending),
@@ -6264,7 +6360,7 @@ impl App {
         let mut list = Column::new().spacing(6).padding([4, 18]);
         if tab == feed::Tab::Circle && self.contacts.is_none() {
             if !self.account_loaded {
-                list = list.push(text(tr("Loading your follow list…", "Deine Folgeliste wird geladen …")).color(style::muted()));
+                list = list.push(mascot::loading(tr("Loading your follow list…", "Deine Folgeliste wird geladen …")));
             } else if self.confirm_new_contacts {
                 list = list.push(
                     container(
@@ -6329,8 +6425,11 @@ impl App {
             );
         }
         if count == 0 && !(tab == feed::Tab::Circle && self.contacts.is_none()) {
-            let msg = if state.is_some_and(|s| s.loaded) { tr("Nothing here yet.", "Hier ist noch nichts.") } else { tr("Loading notes…", "Notizen werden geladen …") };
-            list = list.push(text(msg).color(style::muted()));
+            list = list.push(if state.is_some_and(|s| s.loaded) {
+                text(tr("Nothing here yet.", "Hier ist noch nichts.")).color(style::muted()).into()
+            } else {
+                mascot::loading(tr("Loading notes…", "Notizen werden geladen …"))
+            });
         }
         if count > 0 {
             let older = state.is_some_and(|s| s.loading_older);
@@ -6346,10 +6445,10 @@ impl App {
                 .padding(10),
             );
         }
-        let notes = kinetic::kinetic(
+        let notes = kinetic::lifted(
             vscroll(list).id("feed").on_scroll(move |v| Message::Scrolled(ScrollSpot::Feed(tab), v.absolute_offset().y)).height(Length::Fill).width(Length::Fill),
         );
-        container(column![top, notes]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
+        container(column![top, self.with_reading_button(notes)]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
     /// One note in a feed or thread. `inner` is the reposted note of a repost.
@@ -6398,7 +6497,7 @@ impl App {
         let mut col = Column::new().spacing(4).width(Length::Fill);
         if inner.is_some() {
             col = col.push(
-                mouse_area(text(format!("🔁 {} {}", self.name(&event.pubkey), tr("reposted", "hat geteilt"))).size(12).color(style::muted()))
+                mouse_area(icons::labelled_in(format!("🔁 {} {}", self.name(&event.pubkey), tr("reposted", "hat geteilt")), 12.0, style::muted()))
                     .on_press(Message::OpenUser(event.pubkey))
                     .on_right_press(Message::Context(Menu::User(event.pubkey))),
             );
@@ -6487,14 +6586,14 @@ impl App {
         let reposted = self.reposted.contains(&id);
         let mut actions = row![].spacing(4).align_y(Alignment::Center);
         if article {
-            actions = actions.push(button(text(format!("📖 {}", tr("Read", "Lesen"))).size(12)).padding([2, 8]).style(style::ghost).on_press(Message::OpenReader(id, false)));
+            actions = actions.push(button(icons::labelled(format!("📖 {}", tr("Read", "Lesen")), 12.0)).padding([2, 8]).style(style::ghost).on_press(Message::Media(media_ui::MediaMsg::Read(id))));
         } else {
-            actions = actions.push(button(text(format!("💬 {}", tr("Thread", "Thread"))).size(12)).padding([2, 8]).style(style::ghost).on_press(Message::OpenThread(id)));
+            actions = actions.push(button(icons::labelled(format!("💬 {}", tr("Thread", "Thread")), 12.0)).padding([2, 8]).style(style::ghost).on_press(Message::OpenThread(id)));
         }
         if self.can_sign() {
             if !article {
                 actions = actions.push(
-                    button(text(if reposted { "🔁 ✓" } else { "🔁" }).size(12)).padding([2, 8]).style(style::row(reposted)).on_press_maybe((!reposted).then(|| Message::Repost(Box::new(note.clone())))),
+                    button(icons::labelled(if reposted { "🔁 ✓" } else { "🔁" }, 12.0)).padding([2, 8]).style(style::row(reposted)).on_press_maybe((!reposted).then(|| Message::Repost(Box::new(note.clone())))),
                 );
             }
             let like: Element<'a, Message> = match mine {
@@ -6512,13 +6611,13 @@ impl App {
                     )
                     .into()
                 }
-                None => button(text("💜 +").size(12)).padding([2, 8]).style(style::ghost).on_press(Message::Like(Box::new(note.clone()))).into(),
+                None => button(icons::line(Line::Heart, 15.0)).padding([2, 8]).style(style::ghost).on_press(Message::Like(Box::new(note.clone()))).into(),
             };
             actions = actions.push(like);
         }
         actions = actions.push(
             iced::widget::tooltip(
-                button(text("⤢").size(13)).padding([2, 8]).style(style::ghost).on_press(Message::OpenReader(id, false)),
+                button(icons::line(Line::Expand, 15.0)).padding([2, 8]).style(style::ghost).on_press(Message::OpenReader(id, false)),
                 container(text(tr("Show big, select text", "Groß anzeigen, Text markieren")).size(12)).padding(6).style(style::card),
                 iced::widget::tooltip::Position::Top,
             ),
@@ -6531,7 +6630,7 @@ impl App {
         let card = container(row![avatar, col].spacing(12)).padding([10, 12]).style(style::card);
         mouse_area(card)
             .on_right_press(Message::Context(Menu::Note(Box::new(note.clone()))))
-            .on_double_click(if article { Message::OpenReader(id, false) } else { Message::OpenThread(id) })
+            .on_double_click(if article { Message::Media(media_ui::MediaMsg::Read(id)) } else { Message::OpenThread(id) })
             .into()
     }
 
@@ -6552,7 +6651,7 @@ impl App {
     /// An article in a feed: picture, title, summary.
     fn article_preview<'a>(&'a self, note: &Event) -> Element<'a, Message> {
         let mut col = Column::new().spacing(6);
-        col = col.push(text(format!("📰 {}", tr("Article", "Artikel"))).size(11).color(style::muted()));
+        col = col.push(icons::labelled_in(format!("📰 {}", tr("Article", "Artikel")), 11.0, style::muted()));
         if let Some(handle) = feed::article_image(note).and_then(|u| self.picture(Fit::Inline, &u).cloned()) {
             col = col.push(container(image(handle).content_fit(iced::ContentFit::Cover).border_radius(8.0)).max_height(200).width(Length::Fill));
         }
@@ -6560,7 +6659,7 @@ impl App {
             col = col.push(text(title).font(style::MANROPE_BOLD).size(18));
         }
         col = col.push(text(feed::article_summary(note)).size(14).color(style::muted()).wrapping(text::Wrapping::WordOrGlyph));
-        mouse_area(col).on_press(Message::OpenReader(note.id, false)).interaction(iced::mouse::Interaction::Pointer).into()
+        mouse_area(col).on_press(Message::Media(media_ui::MediaMsg::Read(note.id))).interaction(iced::mouse::Interaction::Pointer).into()
     }
 
     /// A video link: its preview picture if the note has one, ▶ plays it in the system player.
@@ -6636,7 +6735,7 @@ impl App {
     fn video_card_inner<'a>(&'a self, note: &Event, url: String) -> Element<'a, Message> {
         // Playing muted already (thread, reader): the moving picture itself.
         if let Some((_, frame)) = self.inline_frames.get(&url) {
-            let badge = container(text("🔇").size(13)).padding([3, 7]).style(|_: &Theme| style::chip_solid(iced::Color { a: 0.55, ..iced::Color::BLACK }));
+            let badge = container(icons::line(Line::SoundOff, 15.0)).padding([3, 7]).style(|_: &Theme| style::chip_solid(iced::Color { a: 0.55, ..iced::Color::BLACK }));
             let face = iced::widget::stack![
                 container(image(frame.clone()).content_fit(iced::ContentFit::Contain).border_radius(8.0)).max_width(420).max_height(300),
                 container(badge).padding(8),
@@ -6687,13 +6786,13 @@ impl App {
         col = col.push(
             row![
                 text(tr("Thread", "Thread")).font(style::MANROPE_BOLD).size(16).width(Length::Fill),
-                button(text("✕").size(13)).style(style::ghost).on_press(Message::CloseThread),
+                button(icons::line(Line::Close, 15.0)).style(style::ghost).on_press(Message::CloseThread),
             ]
             .align_y(Alignment::Center),
         );
         match self.thread_root.and_then(|r| self.notes.get(&r)) {
             Some(root) => col = col.push(self.note_card_in(root, None, true)),
-            None => col = col.push(text(tr("Loading the start of the thread…", "Anfang des Threads wird geladen …")).size(13).color(style::muted())),
+            None => col = col.push(mascot::loading(tr("Loading the start of the thread…", "Anfang des Threads wird geladen …"))),
         }
         if self.thread_ids.is_empty() {
             col = col.push(text(tr("No replies yet.", "Noch keine Antworten.")).size(13).color(style::muted()));
@@ -6708,7 +6807,7 @@ impl App {
                 let parent = feed::thread_refs(e).1.filter(|p| Some(*p) != self.thread_root).and_then(|p| self.notes.get(&p));
                 let mut entry = Column::new().spacing(2);
                 if let Some(p) = parent {
-                    entry = entry.push(text(format!("↪ {}: {}", self.name(&p.pubkey), excerpt(&self.plain_text(&p.content), 50))).size(11).color(style::muted()));
+                    entry = entry.push(icons::labelled_in(format!("↪ {}: {}", self.name(&p.pubkey), excerpt(&self.plain_text(&p.content), 50)), 11.0, style::muted()));
                 }
                 let entry = entry.push(self.note_card_in(e, None, true));
                 // The reply the thread was opened from: marked.
@@ -6743,11 +6842,11 @@ impl App {
             column![
                 picker,
                 row![
-                    button(text("😊").size(16)).padding([6, 8]).style(style::row(open)).on_press(if open { Message::ClosePicker } else { Message::OpenPicker(Picker::Thread) }),
+                    button(icons::line(Line::Reactions, 18.0)).padding([6, 8]).style(style::row(open)).on_press(if open { Message::ClosePicker } else { Message::OpenPicker(Picker::Thread) }),
                     attach,
                     input,
                     draft::enter_switch(Message::ToggleEnter),
-                    button(text("➤").size(14))
+                    button(icons::line(Line::Send, 16.0))
                         .padding([8, 12])
                         .style(style::pill)
                         .on_press_maybe((!self.thread_composer.trim().is_empty() && !self.thread_sending).then_some(Message::SendThreadReply)),
@@ -6766,8 +6865,18 @@ impl App {
 
     /// Conversations, newest first.
     fn view_dm_list(&self) -> Element<'_, Message> {
+        if self.settings.side_hidden {
+            let mut peers: Vec<(&PublicKey, &Vec<Dm>)> = self.dms.iter().filter(|(p, _)| !self.muted.contains(p)).collect();
+            peers.sort_by_key(|(_, l)| std::cmp::Reverse(l.last().map(|m| m.at).unwrap_or(Timestamp::from(0))));
+            let mut slim = Column::new();
+            for (peer, _) in peers.into_iter().take(300) {
+                let face = container(self.avatar(peer, 32)).center(Length::Fill);
+                slim = slim.push(ui::slim_entry(face.into(), self.name(peer), self.dm_peer.as_ref() == Some(peer), self.dm_unread(peer), Message::OpenDm(*peer)));
+            }
+            return self.slim_side(slim);
+        }
         let mut col = Column::new().spacing(2).padding([12, 10]);
-        col = col.push(text(tr("Direct messages", "Direktnachrichten")).font(style::MANROPE_BOLD).size(16)).push(space().height(6));
+        col = col.push(row![text(tr("Direct messages", "Direktnachrichten")).font(style::MANROPE_BOLD).size(16).width(Length::Fill), self.side_toggle()].align_y(Alignment::Center)).push(space().height(6));
         if !self.can_sign() {
             col = col.push(text(tr("Direct messages need your nsec: they are encrypted for your key.", "Direktnachrichten brauchen deinen nsec: sie sind für deinen Schlüssel verschlüsselt.")).size(13).color(style::muted()));
         } else {
@@ -6798,8 +6907,11 @@ impl App {
             let mut peers: Vec<(&PublicKey, &Vec<Dm>)> = self.dms.iter().filter(|(p, _)| !self.muted.contains(p)).collect();
             peers.sort_by_key(|(_, l)| std::cmp::Reverse(l.last().map(|m| m.at).unwrap_or(Timestamp::from(0))));
             if peers.is_empty() {
-                let msg = if self.dm_loading { tr("Loading messages…", "Nachrichten werden geladen …") } else { tr("No conversations yet.", "Noch keine Unterhaltungen.") };
-                col = col.push(container(text(msg).size(13).color(style::muted())).padding([4, 8]));
+                col = col.push(if self.dm_loading {
+                    mascot::loading_small(tr("Loading messages…", "Nachrichten werden geladen …"))
+                } else {
+                    container(text(tr("No conversations yet.", "Noch keine Unterhaltungen.")).size(13).color(style::muted())).padding([4, 8]).into()
+                });
             }
             for (peer, list) in peers.into_iter().take(300) {
                 let unread = self.dm_unread(peer);
@@ -6824,7 +6936,7 @@ impl App {
                 col = col.push(button(line).width(Length::Fill).padding([6, 8]).style(style::row(selected)).on_press(Message::OpenDm(*peer)));
             }
         }
-        container(column![kinetic::kinetic(vscroll(col).height(Length::Fill)), self.view_call_panel(), self.view_footer()]).width(260).height(Length::Fill).style(style::panel_bg).into()
+        container(column![kinetic::kinetic(vscroll(col).height(Length::Fill)), self.view_mini_player(), self.view_call_panel(), self.view_footer()]).width(ui::SIDE).height(Length::Fill).style(style::panel_bg).into()
     }
 
     /// One conversation.
@@ -7015,7 +7127,7 @@ impl App {
                 ]
                 .spacing(8)
                 .into(),
-                None => button(text(format!("🖼️ {} · {size}", tr("Show picture", "Bild anzeigen"))).size(13)).padding([4, 10]).style(style::ghost_box).on_press(Message::DmFileLoad(f.clone())).into(),
+                None => button(icons::labelled(format!("🖼️ {} · {size}", tr("Show picture", "Bild anzeigen")), 13.0)).padding([4, 10]).style(style::ghost_box).on_press(Message::DmFileLoad(f.clone())).into(),
             };
         }
         let mut info = column![
@@ -7112,11 +7224,11 @@ impl App {
             let mut tools = row![].spacing(2).align_y(Alignment::Center);
             if self.can_sign() && !m.legacy {
                 tools = tools
-                    .push(button(text("💜").size(12)).padding([0, 6]).style(style::ghost).on_press(Message::DmReact(m.id, "💜".into(), None)))
+                    .push(button(icons::line(Line::Heart, 14.0)).padding([0, 6]).style(style::ghost).on_press(Message::DmReact(m.id, "💜".into(), None)))
                     .push(button(text("+😊").size(12)).padding([0, 6]).style(style::ghost).on_press(Message::OpenPicker(Picker::DmReact(m.id))))
                     .push(button(text(tr("Reply", "Antworten")).size(12)).padding([0, 8]).style(style::ghost).on_press(Message::DmReply(m.id)));
             }
-            tools = tools.push(button(text("🌐").size(12)).padding([0, 6]).style(style::ghost).on_press(Message::Translate(m.id, m.text.clone())));
+            tools = tools.push(button(icons::line(Line::World, 14.0)).padding([0, 6]).style(style::ghost).on_press(Message::Translate(m.id, m.text.clone())));
             let mut body = Column::new().spacing(3).width(Length::Fill);
             let mut floating: Option<Element<'_, Message>> = None;
             if !grouped {
@@ -7214,7 +7326,7 @@ impl App {
             col = col.push(container(line).padding(iced::Padding { top: if grouped { 0.0 } else { 10.0 }, ..iced::Padding::ZERO }));
             prev = Some(m);
         }
-        let messages = kinetic::kinetic(vscroll(col).anchor_bottom().height(Length::Fill).width(Length::Fill));
+        let messages = kinetic::chat(vscroll(col).anchor_bottom().height(Length::Fill).width(Length::Fill));
 
         // Fixed slots above the input, as in the group chat (focus stays).
         let none = || -> Element<'_, Message> { container(Column::new()).into() };
@@ -7228,7 +7340,7 @@ impl App {
         };
         let input = draft::editor(&self.dm_composer, "dm_composer", format!("{} {}", tr("Message to", "Nachricht an"), self.name(&peer)), self.can_sign().then_some(Message::DmComposer as fn(_) -> _), Message::SendDm, 12);
         let open = matches!(self.picker, Some(Picker::Composer));
-        let emoji_button = button(text("😊").size(18))
+        let emoji_button = button(icons::line(Line::Reactions, 21.0))
             .padding([8, 10])
             .style(style::row(open))
             .on_press(if open { Message::ClosePicker } else { Message::OpenPicker(Picker::Composer) });
@@ -7238,8 +7350,8 @@ impl App {
         };
         let reply: Element<'_, Message> = match self.dm_reply.and_then(|id| list.iter().find(|m| m.id == id)) {
             Some(target) => row![
-                text(format!("↪ {}: {}", tr("Replying to", "Antwort auf"), excerpt(&target.text, 60))).size(13).color(style::muted()).width(Length::Fill),
-                button(text("✕").size(13)).style(style::ghost).on_press(Message::DmCancelReply),
+                icons::labelled_in(format!("↪ {}: {}", tr("Replying to", "Antwort auf"), excerpt(&target.text, 60)), 13.0, style::muted()).width(Length::Fill),
+                button(icons::line(Line::Close, 15.0)).style(style::ghost).on_press(Message::DmCancelReply),
             ]
             .align_y(Alignment::Center)
             .into(),
@@ -7253,24 +7365,24 @@ impl App {
     /// The settings, over the whole window: sections on the left (Nostrord-like).
     fn view_settings(&self, tab: SettingsTab) -> Element<'_, Message> {
         let tabs = [
-            (SettingsTab::Profile, "👤", tr("Profile", "Profil")),
-            (SettingsTab::Keys, "🔑", tr("Backup keys", "Schlüssel sichern")),
-            (SettingsTab::Account, "👥", tr("Accounts", "Konten")),
-            (SettingsTab::Look, "🎨", tr("Appearance", "Darstellung")),
-            (SettingsTab::Language, "🌐", tr("Language & translation", "Sprache & Übersetzung")),
-            (SettingsTab::Pictures, "🖼", tr("Media", "Medien")),
-            (SettingsTab::Notifications, "🔔", tr("Notifications", "Benachrichtigungen")),
-            (SettingsTab::Desktop, "🖥", tr("Tray & start", "Tray & Start")),
-            (SettingsTab::Network, "🛰", tr("Network & Tor", "Netzwerk & Tor")),
-            (SettingsTab::Voice, "🎙", tr("Voice & audio", "Sprache & Audio")),
-            (SettingsTab::Muted, "🔇", tr("Muted", "Stummgeschaltet")),
-            (SettingsTab::Filter, "🛡", tr("Spam filter", "Spam-Filter")),
+            (SettingsTab::Profile, Line::Account, tr("Profile", "Profil")),
+            (SettingsTab::Keys, Line::Key, tr("Backup keys", "Schlüssel sichern")),
+            (SettingsTab::Account, Line::Accounts, tr("Accounts", "Konten")),
+            (SettingsTab::Look, Line::Design, tr("Appearance", "Darstellung")),
+            (SettingsTab::Language, Line::Language, tr("Language & translation", "Sprache & Übersetzung")),
+            (SettingsTab::Pictures, Line::Media, tr("Media", "Medien")),
+            (SettingsTab::Notifications, Line::Bell, tr("Notifications", "Benachrichtigungen")),
+            (SettingsTab::Desktop, Line::Tray, tr("Tray & start", "Tray & Start")),
+            (SettingsTab::Network, Line::Relays, tr("Network & Tor", "Netzwerk & Tor")),
+            (SettingsTab::Voice, Line::Mic, tr("Voice & audio", "Sprache & Audio")),
+            (SettingsTab::Muted, Line::SoundOff, tr("Muted", "Stummgeschaltet")),
+            (SettingsTab::Filter, Line::Shield, tr("Spam filter", "Spam-Filter")),
         ];
         let mut nav = Column::new().spacing(2).width(220);
         nav = nav.push(container(text(tr("SETTINGS", "EINSTELLUNGEN")).size(12).font(style::MANROPE_BOLD).color(style::muted())).padding([4, 10]));
         for (t, icon, label) in tabs {
             nav = nav.push(
-                button(row![text(icon).size(15), text(label).size(14)].spacing(10).align_y(Alignment::Center))
+                button(row![icons::line(icon, 18.0), text(label).size(14)].spacing(10).align_y(Alignment::Center))
                     .width(Length::Fill)
                     .padding([8, 10])
                     .style(style::row(t == tab))
@@ -7296,7 +7408,7 @@ impl App {
             SettingsTab::Muted => self.settings_muted(),
             SettingsTab::Keys => self.settings_keys(),
         };
-        let close = button(text("✕").size(16)).padding([8, 12]).style(style::ghost_box).on_press(Message::CloseOverlay);
+        let close = button(icons::line(Line::Close, 18.0)).padding([8, 12]).style(style::ghost_box).on_press(Message::CloseOverlay);
         let content = column![
             text(title).size(24).font(style::MANROPE_BOLD),
             container(iced::widget::rule::horizontal(1)).padding([4, 0]),
@@ -7445,9 +7557,93 @@ impl App {
         col.into()
     }
 
+    /// The page with the "Aa" button at its bottom right corner.
+    fn with_reading_button<'a>(&'a self, page: Element<'a, Message>) -> Element<'a, Message> {
+        let open = matches!(self.menu, Some((Menu::Reading, _)));
+        let aa = button(container(icons::line(Line::Text, 20.0)).center(Length::Fill))
+            .width(42)
+            .height(42)
+            .padding(0)
+            .style(style::float_button)
+            .on_press(if open { Message::CloseMenu } else { Message::Context(Menu::Reading) });
+        let aa: Element<'a, Message> = if open {
+            aa.into()
+        } else {
+            iced::widget::tooltip(
+                aa,
+                container(text(tr("Reading options, red night light", "Leseoptionen, rotes Nachtlicht")).size(12)).padding(6).style(style::card),
+                iced::widget::tooltip::Position::Left,
+            )
+            .into()
+        };
+        iced::widget::stack![page, container(aa).align_right(Length::Fill).align_bottom(Length::Fill).padding([16, 20])].into()
+    }
+
+    fn view_reading_menu(&self) -> Element<'_, Message> {
+        container(self.reading_options()).width(READING_MENU_WIDTH).padding(16).style(style::dialog).into()
+    }
+
+    /// Background, red night light, text size, serif, line spacing (as on the phone).
+    fn reading_options(&self) -> Element<'_, Message> {
+        use media_ui::{MediaMsg, ReaderEdit};
+        let r = &self.settings.reader;
+        let red = r.mode == "red";
+        let edit = |e: ReaderEdit| Message::Media(MediaMsg::Reader(e));
+        let head = |label: &'static str| text(label).size(12).font(style::MANROPE_BOLD).color(style::muted());
+        let mode = |id: &'static str, label: &'static str| -> Element<'_, Message> {
+            let look = style::reading_look(id);
+            let sample = container(text("Aa").size(16).font(style::MANROPE_BOLD).color(look.text)).center_x(Length::Fill).center_y(38).style(style::swatch(look.bg, 8.0));
+            button(column![sample, container(text(label).size(11)).center_x(Length::Fill)].spacing(4)).width(Length::Fill).padding(4).style(style::tile(r.mode == id)).on_press(edit(ReaderEdit::Mode(id))).into()
+        };
+        let mut col = column![
+            head(tr("Background", "Hintergrund")),
+            row![mode("app", tr("App", "App")), mode("light", tr("Light", "Hell")), mode("sepia", tr("Sepia", "Sepia")), mode("night", tr("Night", "Nacht"))].spacing(6),
+            row![
+                column![text(tr("Red night light", "Rotes Nachtlicht")).size(14), text(tr("Only red light, pictures too. Easy on eyes in the dark.", "Nur rotes Licht, auch in Bildern. Schont die Augen im Dunkeln.")).size(11).color(style::muted())]
+                    .spacing(2)
+                    .width(Length::Fill),
+                iced::widget::toggler(red).on_toggle(move |on| edit(ReaderEdit::Red(on))),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+        if red {
+            let at = red::LEVELS.iter().position(|l| (l - r.red_level).abs() < 0.02).unwrap_or(red::LEVELS.len() - 2);
+            col = col.push(
+                row![
+                    text(tr("Brightness", "Helligkeit")).size(13).width(90),
+                    iced::widget::slider(0..=(red::LEVELS.len() as u8 - 1), at as u8, move |i| edit(ReaderEdit::Level(red::LEVELS[i as usize]))),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        col = col.push(iced::widget::rule::horizontal(1));
+        col = col.push(
+            row![
+                text(tr("Text size", "Schriftgröße")).size(14).width(Length::Fill),
+                button(text("A−").size(13)).padding([5, 12]).style(style::ghost_box).on_press(edit(ReaderEdit::Size(-1))),
+                container(text(format!("{:.0} %", r.size * 100.0)).size(13)).center_x(52),
+                button(text("A+").size(13)).padding([5, 12]).style(style::ghost_box).on_press(edit(ReaderEdit::Size(1))),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        );
+        col = col.push(row![text(tr("Serif", "Serifen")).size(14).width(Length::Fill), iced::widget::toggler(r.serif).on_toggle(move |on| edit(ReaderEdit::Serif(on)))].align_y(Alignment::Center));
+        col = col.push(row![text(tr("Wide lines", "Weiter Abstand")).size(14).width(Length::Fill), iced::widget::toggler(r.wide).on_toggle(move |on| edit(ReaderEdit::Wide(on)))].align_y(Alignment::Center));
+        col.into()
+    }
+
     fn settings_look(&self) -> Element<'_, Message> {
-        let current = style::look().id;
+        let current = style::chosen().id;
         let mut col = Column::new().spacing(12);
+        col = col.push(settings_heading(tr("Reading", "Lesen")));
+        col = col.push(settings_hint(tr(
+            "Background and text for the whole app. Also behind the Aa button at the bottom right of feeds and profiles.",
+            "Hintergrund und Text für die ganze App. Auch über den Knopf Aa unten rechts in Feeds und Profilen.",
+        )));
+        col = col.push(container(self.reading_options()).max_width(420).padding(14).style(style::soft_box));
         col = col.push(settings_heading(tr("Theme", "Thema")));
         let mut grid = Row::new().spacing(10);
         for l in style::LOOKS.iter() {
@@ -7506,7 +7702,7 @@ impl App {
             row![
                 button(text("−").size(18)).padding([2, 14]).style(style::ghost).on_press_maybe((zoom > ZOOM_STEPS[0] + 0.001).then_some(Message::Zoom(-1))),
                 container(text(format!("{} %", (zoom * 100.0).round())).font(style::MANROPE_BOLD).size(15)).center_x(70),
-                button(text("+").size(18)).padding([2, 14]).style(style::ghost).on_press_maybe((zoom < ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 0.001).then_some(Message::Zoom(1))),
+                button(icons::line(Line::Plus, 21.0)).padding([2, 14]).style(style::ghost).on_press_maybe((zoom < ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 0.001).then_some(Message::Zoom(1))),
                 button(text(tr("Reset", "Zurücksetzen")).size(13)).padding([6, 12]).style(style::ghost).on_press_maybe(((zoom - 1.0).abs() > 0.001).then_some(Message::Zoom(0))),
             ]
             .spacing(6)
@@ -7580,7 +7776,7 @@ impl App {
             }
             translate::Translation::Failed(e) => (format!("⚠ {}: {}", tr("Translation failed", "Übersetzung fehlgeschlagen"), excerpt(e, 120)), None),
         };
-        let top = row![text(head).size(11).color(style::muted()).width(Length::Fill), button(text("✕").size(11)).padding([0, 6]).style(style::ghost).on_press(Message::HideTranslation(id))]
+        let top = row![text(head).size(11).color(style::muted()).width(Length::Fill), button(icons::line(Line::Close, 13.0)).padding([0, 6]).style(style::ghost).on_press(Message::HideTranslation(id))]
             .align_y(Alignment::Center);
         let mut col = column![top].spacing(2);
         if let Some(b) = body {
@@ -7649,19 +7845,19 @@ impl App {
         col = col.push(settings_hint(tr("It starts in the tray when the tray icon is on.", "Es startet im Tray, wenn das Tray-Symbol an ist.")));
         col = col.push(settings_heading(tr("Start area", "Startbereich")));
         col = col.push(settings_hint(tr("Open when Fujin Air starts.", "Wird geöffnet, wenn Fujin Air startet.")));
-        let area = |a: store::StartArea, icon: &'static str, label: &'static str| -> Element<'_, Message> {
-            button(row![text(icon).size(14), text(label).size(12)].spacing(5).align_y(Alignment::Center))
+        let area = |a: store::StartArea, icon: Line, label: &'static str| -> Element<'_, Message> {
+            button(row![icons::line(icon, 16.0), text(label).size(12)].spacing(5).align_y(Alignment::Center))
                 .padding([7, 10])
                 .style(style::tile(self.settings.start_area == a))
                 .on_press(Message::SetStartArea(a))
                 .into()
         };
         let areas = row![
-            area(store::StartArea::Groups, "🏠", tr("Groups", "Gruppen")),
-            area(store::StartArea::Everyone, "🌍", tr("Everyone", "Alle")),
-            area(store::StartArea::Circle, "💜", tr("My circle", "Mein Kreis")),
-            area(store::StartArea::Live, "🔴", tr("Live", "Live")),
-            area(store::StartArea::Music, "🎵", tr("Music & podcasts", "Musik & Podcasts")),
+            area(store::StartArea::Groups, Line::People, tr("Groups", "Gruppen")),
+            area(store::StartArea::Everyone, Line::World, tr("Everyone", "Alle")),
+            area(store::StartArea::Circle, Line::Heart, tr("My circle", "Mein Kreis")),
+            area(store::StartArea::Live, Line::Live, tr("Live", "Live")),
+            area(store::StartArea::Music, Line::Music, tr("Music & podcasts", "Musik & Podcasts")),
         ]
         .spacing(6)
         .wrap()
@@ -7792,7 +7988,7 @@ impl App {
             }
             col = col.push(r);
         }
-        col = col.push(button(text(tr("+ Add account", "+ Konto hinzufügen")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::AddAccount));
+        col = col.push(button(icons::labelled(tr("+ Add account", "+ Konto hinzufügen"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::AddAccount));
         col.into()
     }
 
@@ -7803,7 +7999,7 @@ impl App {
 
     fn attach_for(&self, thread: bool, size: f32, pad: [u16; 2]) -> Element<'_, Message> {
         let open = matches!(self.menu, Some((Menu::Attach(_), _)));
-        let face = button(text(if self.attaching { "⏳" } else { "📎" }).size(size))
+        let face = button(icons::line(if self.attaching { Line::Refresh } else { Line::Attach }, size * 1.15))
             .padding(pad)
             .style(style::row(open))
             .on_press_maybe((!self.attaching).then_some(Message::Context(Menu::Attach(thread))));
@@ -7832,13 +8028,13 @@ impl App {
         let shown: Element<'a, Message> = match self.picture(Fit::Full, url).or_else(|| self.picture(Fit::Inline, url)) {
             // Mouse wheel zooms, dragging moves it.
             Some(handle) => iced::widget::image::Viewer::new(handle.clone()).width(w).height(h).min_scale(0.5).max_scale(8.0).scale_step(0.15).into(),
-            None => text(tr("Loading…", "Lädt …")).color(style::muted()).into(),
+            None => mascot::loading(tr("Loading…", "Lädt …")),
         };
         let gif = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().ends_with(".gif");
         let saved = self.settings.gifs.iter().any(|u| u == url);
         let mut actions = row![
             text(tr("Mouse wheel: zoom · drag: move", "Mausrad: zoomen · ziehen: verschieben")).size(12).color(style::muted()),
-            button(text(tr("💾 Save", "💾 Speichern")).size(13).font(style::MANROPE_BOLD)).padding([6, 12]).style(style::pill).on_press(Message::SavePicture(url.to_string())),
+            button(icons::labelled_bold(tr("💾 Save", "💾 Speichern"), 13.0)).padding([6, 12]).style(style::pill).on_press(Message::SavePicture(url.to_string())),
             button(text(tr("Open in browser", "Im Browser öffnen")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::OpenLink(url.to_string())),
             button(text(tr("Copy link", "Link kopieren")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::CopyText(url.to_string())),
         ]
@@ -7896,12 +8092,12 @@ fn badge<'a>(n: usize, mention: bool) -> Element<'a, Message> {
 
 /// One formatted piece of a word.
 fn styled_text<'a>(seg: String, f: compose::Fmt) -> Element<'a, Message> {
-    let mut span = iced::widget::span(seg).size(15);
+    let mut span = iced::widget::span(seg).size(style::read_px(15.0)).font(style::read_font());
     if f.bold {
-        span = span.font(style::MANROPE_BOLD);
+        span = span.font(iced::Font { weight: iced::font::Weight::Bold, ..style::read_font() });
     }
     if f.italic {
-        span = span.font(iced::Font { style: iced::font::Style::Italic, ..if f.bold { style::MANROPE_BOLD } else { style::MANROPE } }).color(style::soft());
+        span = span.font(iced::Font { style: iced::font::Style::Italic, weight: if f.bold { iced::font::Weight::Bold } else { iced::font::Weight::Normal }, ..style::read_font() }).color(style::soft());
     }
     if f.code {
         span = span.font(iced::Font::MONOSPACE).color(style::lilac()).background(iced::Color { a: 0.5, ..style::hover() });
@@ -7912,7 +8108,7 @@ fn styled_text<'a>(seg: String, f: compose::Fmt) -> Element<'a, Message> {
     if f.spoiler {
         span = span.color(style::hover()).background(style::hover());
     }
-    iced::widget::rich_text([span]).on_link_click(iced::never).wrapping(text::Wrapping::WordOrGlyph).into()
+    iced::widget::rich_text([span]).line_height(style::read_line()).on_link_click(iced::never).wrapping(text::Wrapping::WordOrGlyph).into()
 }
 
 /// The date between days in a chat ("Today", "10 Nov").
@@ -7983,6 +8179,20 @@ fn time_label(at: Timestamp) -> String {
 
 /// A vertical scrollable with a thin, themed scrollbar that sits beside the
 /// content instead of over it.
+/// The menus above my name and the sound button start here (right of the rail).
+const FOOT_MENU_X: f32 = 80.0;
+const AUDIO_MENU_WIDTH: f32 = 320.0;
+const READING_MENU_WIDTH: f32 = 350.0;
+/// About its height with the brightness line, to keep it on the screen.
+const READING_MENU_HEIGHT: f32 = 390.0;
+
+/// The list of a page that has just one (its position: `App::page_offsets`).
+const PAGE_SCROLL: &str = "page_scroll";
+
+fn page_scroll<'a>(section: Section, content: impl Into<Element<'a, Message>>) -> iced::widget::Scrollable<'a, Message> {
+    vscroll(content).id(PAGE_SCROLL).on_scroll(move |v| Message::Scrolled(ScrollSpot::Page(section), v.absolute_offset().y)).height(Length::Fill)
+}
+
 fn vscroll<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Scrollable<'a, Message> {
     scrollable(content)
         .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6).spacing(4)))

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use iced::widget::{button, column, container, mouse_area, row, space, text, text_input, Column};
 use iced::{Alignment, Color, Element, Font, Length, Task, Theme};
 
+use crate::icons;
 use crate::ui::page_header;
 use crate::{i18n, kinetic, net, store, style, tr, vscroll, App, Message, Section};
 
@@ -857,7 +858,7 @@ impl App {
                 .into()
         };
         let tool = |label: String, msg: ConsoleMsg, on: bool| -> Element<'_, Message> {
-            button(text(label).size(12)).padding([5, 10]).style(style::tab(on)).on_press(Message::Console(msg)).into()
+            button(icons::labelled(label, 12.0)).padding([5, 10]).style(style::tab(on)).on_press(Message::Console(msg)).into()
         };
         let bar = row![
             chip("ERR", 1),
@@ -883,7 +884,7 @@ impl App {
         for l in &c.lines {
             log = log.push(view_line(l));
         }
-        let screen = container(kinetic::kinetic(vscroll(log).anchor_bottom().width(Length::Fill).height(Length::Fill)))
+        let screen = container(kinetic::chat(vscroll(log).anchor_bottom().width(Length::Fill).height(Length::Fill)))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_: &Theme| container::Style { background: Some(screen_bg().into()), border: iced::Border { radius: 10.0.into(), width: 1.0, color: edge() }, ..Default::default() });
@@ -921,7 +922,7 @@ impl App {
             body = body.push(self.console_help());
         }
         let state = text(if c.paused { tr("paused", "angehalten") } else { tr("● live", "● live") }).size(12).color(if c.paused { style::muted() } else { Level::Info.color() });
-        let head = page_header(">_", tr("Console · Geek mode", "Konsole · Geek-Modus"), state.into());
+        let head = page_header(icons::Line::Console, tr("Console · Geek mode", "Konsole · Geek-Modus"), state.into());
         container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
@@ -938,7 +939,7 @@ impl App {
             row![
                 text(head).font(Font::MONOSPACE).size(14).color(Level::Cmd.color()),
                 space().width(Length::Fill),
-                button(text("✕").size(14)).style(style::ghost).on_press(Message::Console(ConsoleMsg::NipClose)),
+                button(icons::line(icons::Line::Close, 16.0)).style(style::ghost).on_press(Message::Console(ConsoleMsg::NipClose)),
             ]
             .align_y(Alignment::Center),
         );

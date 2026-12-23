@@ -9,6 +9,7 @@ use iced::widget::{button, column, container, mouse_area, row, text, text_input,
 use iced::{Alignment, Element, Length, Task};
 use nostr_sdk::prelude::*;
 
+use crate::icons;
 use crate::media_ui::MediaMsg;
 use crate::{clip1, excerpt, net, short_npub, style, tr, App, Menu, Message};
 
@@ -157,7 +158,7 @@ impl App {
     pub fn view_people_page(&self) -> Element<'_, Message> {
         let mut col = Column::new().spacing(14);
         col = col.push(
-            text_input(tr("🔍  Search people: name, npub or name@domain", "🔍  Leute suchen: Name, npub oder name@domain"), &self.people.query)
+            text_input(tr("Search people: name, npub or name@domain", "Leute suchen: Name, npub oder name@domain"), &self.people.query)
                 .id("people_search")
                 .on_input(|s| Message::People(PeopleMsg::Query(s)))
                 .padding(12)
@@ -177,17 +178,26 @@ impl App {
         col = col.push(container(text(tr("On Nostr", "Auf Nostr")).size(12).font(style::MANROPE_BOLD).color(style::muted())).padding([8, 8]));
         col = col.push(self.people_status(false));
         for pk in self.shown_hits().filter(|p| !skip.contains(p)).take(30) {
-            let mut label = column![clip1(text(self.name(&pk)).size(14).wrapping(text::Wrapping::None))];
-            if let Some(n) = self.nip05_label(&pk) {
-                label = label.push(clip1(text(n).size(11).color(style::lilac()).wrapping(text::Wrapping::None)));
-            }
-            let line = row![self.avatar(&pk, 30), label.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
-            col = col.push(
-                mouse_area(button(line).width(Length::Fill).padding([4, 8]).style(style::row(false)).on_press(Message::Media(MediaMsg::ShowProfile(pk))))
-                    .on_right_press(Message::Context(Menu::User(pk))),
-            );
+            col = col.push(self.person_line(pk));
         }
         col.into()
+    }
+
+    /// Results for what is typed now (the search page).
+    pub fn found_people(&self) -> Vec<PublicKey> {
+        self.shown_hits().collect()
+    }
+
+    /// One person as a line: picture, name, checked address.
+    pub fn person_line(&self, pk: PublicKey) -> Element<'_, Message> {
+        let mut label = column![clip1(text(self.name(&pk)).size(14).wrapping(text::Wrapping::None))];
+        if let Some(n) = self.nip05_label(&pk) {
+            label = label.push(clip1(text(n).size(11).color(style::lilac()).wrapping(text::Wrapping::None)));
+        }
+        let line = row![self.avatar(&pk, 30), label.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+        mouse_area(button(line).width(Length::Fill).padding([4, 8]).style(style::row(false)).on_press(Message::Media(MediaMsg::ShowProfile(pk))))
+            .on_right_press(Message::Context(Menu::User(pk)))
+            .into()
     }
 
     fn shown_hits(&self) -> impl Iterator<Item = PublicKey> + '_ {
@@ -208,7 +218,7 @@ impl App {
             )
             .to_string()
         } else if self.people.searching || self.people.found_for != q {
-            tr("Searching…", "Suche läuft …").to_string()
+            return crate::mascot::loading_small(tr("Searching…", "Suche läuft …"));
         } else if let Some(e) = &self.people.error {
             format!("{} {e}", tr("Search failed:", "Suche fehlgeschlagen:"))
         } else if self.people.hits.is_empty() {
@@ -249,7 +259,7 @@ impl App {
                         .style(if following { style::ghost_box } else { style::pill })
                         .on_press_maybe((self.contacts.is_some() && self.can_sign()).then_some(Message::ToggleFollow(pk))),
                 )
-                .push(button(text(tr("✉ Message", "✉ Nachricht")).size(12)).padding([6, 12]).style(style::ghost_box).on_press_maybe(self.can_sign().then_some(Message::OpenDm(pk))));
+                .push(button(icons::labelled(tr("✉ Message", "✉ Nachricht"), 12.0)).padding([6, 12]).style(style::ghost_box).on_press_maybe(self.can_sign().then_some(Message::OpenDm(pk))));
         }
         let body = column![top, container(text(about).size(13).color(style::soft())).height(36).clip(true), buttons].spacing(10);
         let card = button(body).width(330).padding(16).style(style::tile(false)).on_press(Message::Media(MediaMsg::ShowProfile(pk)));

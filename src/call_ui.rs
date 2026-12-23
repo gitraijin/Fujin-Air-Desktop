@@ -10,6 +10,7 @@ use iced::{Alignment, Element, Length, Task};
 use nostr_sdk::prelude::*;
 
 use crate::calls::{self, CallEvent, Command, Participant, Status};
+use crate::icons::{self, Line};
 use crate::groups::GroupRef;
 use crate::store::{self, NoiseMode};
 use crate::{net, settings_heading, settings_hint, style, tr, App, Message, Overlay};
@@ -321,7 +322,7 @@ impl App {
     /// "🔊 Voice room" in the group sidebar, with who is in it.
     pub fn voice_room_entry<'a>(&'a self, group: &GroupRef) -> Element<'a, Message> {
         let here = self.call.target == Some(CallTarget::Room(group.clone()));
-        let label = row![text("🔊").size(15), text(tr("Voice room", "Sprachraum")).size(14).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+        let label = row![icons::line(Line::Sound, 18.0), text(tr("Voice room", "Sprachraum")).size(14).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
         let entry = button(label).width(Length::Fill).padding([7, 10]).style(style::row(here)).on_press_maybe((!here && calls::AVAILABLE).then(|| Message::Call(CallMsg::JoinRoom(group.clone()))));
         if !here {
             return entry.into();
@@ -341,11 +342,11 @@ impl App {
         let name = key.map(|k| self.name(&k)).unwrap_or_else(|| id.chars().take(12).collect());
         let avatar: Element<'a, Message> = match key {
             Some(k) => container(self.avatar(&k, 22)).padding(1).style(move |t: &iced::Theme| if speaking { style::speaking(t) } else { container::Style::default() }).into(),
-            None => text("👤").size(16).into(),
+            None => icons::line(Line::Account, 18.0).into(),
         };
         let mut r = row![space().width(22), avatar, crate::clip1(text(name).size(13).wrapping(text::Wrapping::None))].spacing(8).align_y(Alignment::Center);
         if muted {
-            r = r.push(text("🔇").size(11));
+            r = r.push(icons::line(Line::SoundOff, 13.0));
         }
         let line = container(r).padding([3, 8]);
         if me {
@@ -372,7 +373,7 @@ impl App {
             return space().width(0).into();
         }
         let here = self.call.target == Some(CallTarget::Room(group.clone()));
-        let b = button(text(if here { "🔊" } else { "📞" }).size(16))
+        let b = button(icons::line(if here { Line::Sound } else { Line::Phone }, 18.0))
             .padding([6, 9])
             .style(style::row(here))
             .on_press(if here { Message::Call(CallMsg::Hangup) } else { Message::Call(CallMsg::JoinRoom(group.clone())) });
@@ -385,7 +386,7 @@ impl App {
             return space().width(0).into();
         }
         let here = matches!(&self.call.target, Some(CallTarget::Direct { peer: p, .. }) if *p == peer);
-        let b = button(text(if here { "📵" } else { "📞" }).size(16))
+        let b = button(icons::line(if here { Line::PhoneOff } else { Line::Phone }, 18.0))
             .padding([6, 10])
             .style(style::row(here))
             .on_press_maybe(if here { Some(Message::Call(CallMsg::Hangup)) } else { (!self.in_call()).then_some(Message::Call(CallMsg::CallPeer(peer))) });
@@ -412,25 +413,25 @@ impl App {
         let meter = container(container(space().width(Length::Fixed(meter_w * 1.6)).height(4)).style(style::meter(self.call.level, self.call.gate_open && !self.call.muted)))
             .width(160)
             .style(style::fill(style::hover()));
-        let icon = |glyph: &'static str, active: bool, tip: &'static str, msg: Message| -> Element<'_, Message> {
-            crate::ui::tip_below(button(text(glyph).size(15)).padding([5, 8]).style(style::row(active)).on_press(msg).into(), tip.to_string())
+        let icon = |icon: Line, active: bool, tip: &'static str, msg: Message| -> Element<'_, Message> {
+            crate::ui::tip_below(button(icons::line(icon, 18.0)).padding([5, 8]).style(style::row(active)).on_press(msg).into(), tip.to_string())
         };
         let mut head = column![row![text("●").size(10).color(color), text(title).size(13).font(style::MANROPE_BOLD).color(color)].spacing(6).align_y(Alignment::Center)];
-        head = head.push(crate::clip1(text(place).size(12).color(style::soft()).wrapping(text::Wrapping::None)));
+        head = head.push(crate::clip1(icons::labelled_in(place, 12.0, style::soft())));
         if let Some(t) = time {
             head = head.push(text(t).size(11).color(style::muted()));
         }
         let mut col = column![
             row![
                 head.width(Length::Fill),
-                icon("📵", false, tr("Hang up", "Auflegen"), Message::Call(CallMsg::Hangup)),
+                icon(Line::PhoneOff, false, tr("Hang up", "Auflegen"), Message::Call(CallMsg::Hangup)),
             ]
             .align_y(Alignment::Center),
             meter,
             row![
-                icon(if self.call.muted { "🔇" } else { "🎤" }, self.call.muted, tr("Mute (Ctrl+Shift+M)", "Stumm (Strg+Umschalt+M)"), Message::Call(CallMsg::ToggleMute)),
-                icon(if self.call.deafened { "🙉" } else { "🎧" }, self.call.deafened, tr("Deafen (Ctrl+Shift+D)", "Taub (Strg+Umschalt+D)"), Message::Call(CallMsg::ToggleDeafen)),
-                icon("⚙", false, tr("Voice settings", "Spracheinstellungen"), Message::OpenSettingsTab(crate::SettingsTab::Voice)),
+                icon(if self.call.muted { Line::MicOff } else { Line::Mic }, self.call.muted, tr("Mute (Ctrl+Shift+M)", "Stumm (Strg+Umschalt+M)"), Message::Call(CallMsg::ToggleMute)),
+                icon(if self.call.deafened { Line::Deaf } else { Line::Music }, self.call.deafened, tr("Deafen (Ctrl+Shift+D)", "Taub (Strg+Umschalt+D)"), Message::Call(CallMsg::ToggleDeafen)),
+                icon(Line::Settings, false, tr("Voice settings", "Spracheinstellungen"), Message::OpenSettingsTab(crate::SettingsTab::Voice)),
             ]
             .spacing(4),
         ]
@@ -451,8 +452,8 @@ impl App {
             text(self.name(&inc.peer)).size(22).font(style::MANROPE_BOLD),
             text(tr("is calling you …", "ruft dich an …")).size(14).color(style::muted()),
             row![
-                button(text(tr("📵 Decline", "📵 Ablehnen")).size(14).font(style::MANROPE_BOLD)).padding([10, 20]).style(style::danger_pill).on_press(Message::Call(CallMsg::Decline)),
-                button(text(tr("📞 Answer", "📞 Annehmen")).size(14).font(style::MANROPE_BOLD)).padding([10, 20]).style(style::good_pill).on_press(Message::Call(CallMsg::Accept)),
+                button(icons::labelled_bold(tr("📵 Decline", "📵 Ablehnen"), 14.0)).padding([10, 20]).style(style::danger_pill).on_press(Message::Call(CallMsg::Decline)),
+                button(icons::labelled_bold(tr("📞 Answer", "📞 Annehmen"), 14.0)).padding([10, 20]).style(style::good_pill).on_press(Message::Call(CallMsg::Accept)),
             ]
             .spacing(14),
         ]
@@ -460,6 +461,75 @@ impl App {
         .align_x(Alignment::Center)
         .width(340);
         container(col).padding(26).style(style::dialog).into()
+    }
+
+    /// The sound menu next to the gear: which microphone and speakers, how
+    /// loud, and a quick test. Everything else is in the settings.
+    pub fn view_audio_menu(&self) -> Element<'_, Message> {
+        let v = &self.settings.voice;
+        let (ins, outs) = &self.call.devices;
+        let on = calls::AVAILABLE;
+        let devices = |list: &[String]| std::iter::once(default_device()).chain(list.iter().cloned()).collect::<Vec<_>>();
+        let part = |icon: Line, label: &'static str, opts: Vec<String>, current: Option<String>, f: fn(String) -> VoiceEdit| -> Element<'_, Message> {
+            column![
+                row![icons::line_in(icon, 18.0, style::lilac()), text(label).size(13).font(style::MANROPE_BOLD)].spacing(8).align_y(Alignment::Center),
+                pick_list(opts, Some(current.unwrap_or_else(default_device)), move |s| Message::Call(CallMsg::Voice(f(s)))).width(Length::Fill).padding(8).text_size(13),
+            ]
+            .spacing(6)
+            .into()
+        };
+        let testing = self.call.mic_test;
+        let mut col = column![
+            part(Line::Mic, tr("Microphone", "Mikrofon"), devices(ins), v.input.clone(), VoiceEdit::Input),
+            labelled_slider(
+                tr("Microphone boost", "Mikrofon-Verstärkung"),
+                format!("{:+.0} dB", v.input_gain_db),
+                slider(-20.0..=20.0, v.input_gain_db, |x| Message::Call(CallMsg::Voice(VoiceEdit::Gain(x)))).step(1.0f32).into(),
+            ),
+            row![
+                button(text(if testing { tr("Stop", "Stopp") } else { tr("Test", "Testen") }).size(12).font(style::MANROPE_BOLD))
+                    .padding([5, 12])
+                    .style(if testing { style::danger_pill } else { style::ghost_box })
+                    .on_press_maybe(on.then_some(Message::Call(CallMsg::MicTest(!testing)))),
+                container(container(space().width(Length::Fixed((self.call.level * 200.0).clamp(2.0, 200.0))).height(8)).style(style::meter(self.call.level, self.call.gate_open)))
+                    .width(200)
+                    .style(style::fill(style::hover())),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            iced::widget::rule::horizontal(1),
+            part(Line::Sound, tr("Speakers", "Lautsprecher"), devices(outs), v.output.clone(), VoiceEdit::Output),
+            labelled_slider(
+                tr("Speaker volume", "Lautsprecher-Lautstärke"),
+                format!("{:.0} %", v.output_volume * 100.0),
+                slider(0.0..=2.0, v.output_volume, |x| Message::Call(CallMsg::Voice(VoiceEdit::OutVolume(x)))).step(0.05f32).into(),
+            ),
+        ]
+        .spacing(10);
+        if self.in_call() {
+            let toggle = |icon: Line, label: &'static str, active: bool, msg: CallMsg| {
+                button(container(row![icons::line(icon, 17.0), text(label).size(12)].spacing(6).align_y(Alignment::Center)).center_x(Length::Fill)).width(Length::Fill).padding([7, 8]).style(style::tile(active)).on_press(Message::Call(msg))
+            };
+            col = col.push(
+                row![
+                    toggle(if self.call.muted { Line::MicOff } else { Line::Mic }, if self.call.muted { tr("Muted", "Stumm") } else { tr("Mute", "Stummschalten") }, self.call.muted, CallMsg::ToggleMute),
+                    toggle(if self.call.deafened { Line::Deaf } else { Line::Music }, if self.call.deafened { tr("Deafened", "Taub") } else { tr("Deafen", "Taub schalten") }, self.call.deafened, CallMsg::ToggleDeafen),
+                ]
+                .spacing(6),
+            );
+        }
+        if !on {
+            col = col.push(settings_hint(tr("This build has no calls (Windows test build).", "Diese Version kann keine Anrufe (Windows-Testversion).")));
+        }
+        col = col.push(iced::widget::rule::horizontal(1));
+        col = col.push(
+            button(icons::labelled(format!("⚙ {}", tr("Noise, echo, push to talk…", "Rauschen, Echo, Push-to-talk …")), 13.0))
+                .width(Length::Fill)
+                .padding([6, 8])
+                .style(style::row(false))
+                .on_press(Message::MenuPick(Box::new(Message::OpenSettingsTab(crate::SettingsTab::Voice)))),
+        );
+        container(col).width(crate::AUDIO_MENU_WIDTH).padding(14).style(style::dialog).into()
     }
 
     /// Settings → Voice & audio.
@@ -490,7 +560,7 @@ impl App {
             ]
             .spacing(12),
         );
-        col = col.push(button(text(tr("↻ Look for devices again", "↻ Geräte neu suchen")).size(12)).padding([4, 10]).style(style::ghost).on_press(Message::Call(CallMsg::RefreshDevices)));
+        col = col.push(button(icons::labelled(tr("↻ Look for devices again", "↻ Geräte neu suchen"), 12.0)).padding([4, 10]).style(style::ghost).on_press(Message::Call(CallMsg::RefreshDevices)));
         col = col.push(labelled_slider(
             tr("Microphone boost", "Mikrofon-Verstärkung"),
             format!("{:+.0} dB", v.input_gain_db),

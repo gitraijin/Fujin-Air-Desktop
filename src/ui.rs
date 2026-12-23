@@ -12,7 +12,10 @@ use iced::{Alignment, Element, Length, Task, Theme};
 use nostr_sdk::prelude::*;
 
 use crate::groups::{self, GroupRef};
+use crate::icons::{self, Line};
 use crate::media::Fit;
+use crate::media_ui::MediaMsg;
+use crate::search::SearchMsg;
 use crate::store::NotifyLevel;
 use crate::{
     badge, clip1, excerpt, kinetic, letter_avatar, net, rounded, section, store, style, time_label, tr, vscroll, App, Menu,
@@ -87,18 +90,30 @@ pub struct Notif {
     pub target: Option<EventId>,
 }
 
+/// Width of the side column, open and folded.
+pub const SIDE: f32 = 260.0;
+pub const SLIM: f32 = 64.0;
+
 /// Where the quick switcher can go.
 #[derive(Debug, Clone)]
 pub enum Jump {
     Group(GroupRef),
     Dm(PublicKey),
     Home,
+    Groups,
     Notifications,
+    /// These words on the search page.
+    Search(String),
 }
 
 #[derive(Debug, Clone)]
 pub enum UiMsg {
+    /// The groups page.
     ShowHome,
+    /// What the app starts with (the logo): my circle, unless chosen otherwise.
+    ShowStart,
+    /// Folds the side column to a strip of icons, and back.
+    ToggleSide,
     ShowNotifications,
     HomeTab(HomeTab),
     HomeFilter(String),
@@ -213,6 +228,20 @@ impl App {
                 self.leave_dm();
                 self.section = Section::Home;
                 self.thread_root = None;
+            }
+            UiMsg::ShowStart => {
+                return match self.settings.start_area {
+                    store::StartArea::Groups => self.update_ui(UiMsg::ShowHome),
+                    store::StartArea::Everyone => self.update(Message::FeedTab(crate::feed::Tab::All)),
+                    store::StartArea::Circle => self.update(Message::FeedTab(crate::feed::Tab::Circle)),
+                    store::StartArea::Live => self.update(Message::Media(MediaMsg::ShowLive)),
+                    store::StartArea::Music => self.update(Message::Media(MediaMsg::ShowMusic(self.media.audio_tab))),
+                };
+            }
+            UiMsg::ToggleSide => {
+                self.menu = None;
+                self.settings.side_hidden = !self.settings.side_hidden;
+                store::save_settings(&self.settings);
             }
             UiMsg::ShowNotifications => {
                 self.leave_dm();
@@ -388,7 +417,9 @@ impl App {
                         return self.open_group(g);
                     }
                     Jump::Dm(p) => return self.update(Message::OpenDm(p)),
-                    Jump::Home => return self.update_ui(UiMsg::ShowHome),
+                    Jump::Home => return self.update_ui(UiMsg::ShowStart),
+                    Jump::Groups => return self.update_ui(UiMsg::ShowHome),
+                    Jump::Search(q) => return self.update(Message::Search(SearchMsg::For(q))),
                     Jump::Notifications => return self.update_ui(UiMsg::ShowNotifications),
                 }
             }
@@ -721,14 +752,20 @@ impl App {
             .width(48)
             .height(48)
             .style(style::rail_icon(home_active))
-            .on_press(Message::Ui(UiMsg::ShowHome));
+            .on_press(Message::Ui(UiMsg::ShowStart));
         let mut top = Column::new().spacing(10).padding([12, 12]).align_x(Alignment::Center);
-        top = top.push(tip(logo.into(), tr("Home", "Start").to_string(), None));
+        top = top.push(tip(logo.into(), tr("Home", "Start").to_string(), Some(self.start_label().to_string())));
+        let search = button(container(icons::line(Line::Search, 21.0)).center(Length::Fill))
+            .width(48)
+            .height(48)
+            .style(style::rail_icon(self.section == Section::Search))
+            .on_press(Message::Search(SearchMsg::Show));
+        top = top.push(tip(search.into(), tr("Search", "Suche").to_string(), Some(tr("People, notes, groups, messages (Ctrl+Shift+F)", "Leute, Notizen, Gruppen, Nachrichten (Strg+Umschalt+F)").to_string())));
         top = top.push(container(space().height(2).width(32)).style(style::fill(style::hover())));
         for g in &self.saved {
             top = top.push(self.rail_group(g));
         }
-        let add = button(container(text("+").size(22)).center(Length::Fill))
+        let add = button(container(icons::line(Line::Plus, 22.0)).center(Length::Fill))
             .width(48)
             .height(48)
             .style(style::rail_icon(matches!(self.overlay, Some(Overlay::AddGroup | Overlay::JoinGroup))))
@@ -741,7 +778,7 @@ impl App {
         // Bottom: direct messages and notifications.
         let dm_unread = self.dm_unread_total();
         let dm = with_badge(
-            button(container(text("✉").size(20)).center(Length::Fill))
+            button(container(icons::line(Line::Mail, 22.0)).center(Length::Fill))
                 .width(48)
                 .height(48)
                 .style(style::rail_icon(self.section == Section::Direct))
@@ -752,7 +789,7 @@ impl App {
         );
         let unread = self.notif_unread();
         let bell = with_badge(
-            button(container(text("🔔").size(18)).center(Length::Fill))
+            button(container(icons::line(Line::Bell, 21.0)).center(Length::Fill))
                 .width(48)
                 .height(48)
                 .style(style::rail_icon(self.section == Section::Notifications))
@@ -762,7 +799,7 @@ impl App {
             true,
         );
         // Geek mode: live logs and commands (F12).
-        let console = button(container(text(">_").size(15).font(iced::Font::MONOSPACE)).center(Length::Fill))
+        let console = button(container(icons::line(Line::Console, 21.0)).center(Length::Fill))
             .width(48)
             .height(48)
             .style(style::rail_icon(self.section == Section::Console))
@@ -810,39 +847,180 @@ impl App {
     /* Home                                                            */
     /* -------------------------------------------------------------- */
 
+    /// The pages in the side column: icon, name, open now, message.
+    fn home_nav(&self) -> Vec<(Line, &'static str, bool, Message)> {
+        use crate::feed::Tab;
+        let feed = |t: Tab| self.section == Section::Feed && self.feed_tab == t;
+        vec![
+            (Line::Heart, tr("My circle", "Mein Kreis"), feed(Tab::Circle), Message::FeedTab(Tab::Circle)),
+            (Line::World, tr("Everyone", "Alle"), feed(Tab::All), Message::FeedTab(Tab::All)),
+            (Line::People, tr("Groups", "Gruppen"), self.section == Section::Home, Message::Ui(UiMsg::ShowHome)),
+            (Line::Live, tr("Live", "Live"), self.section == Section::Live, Message::Media(MediaMsg::ShowLive)),
+            (Line::Music, tr("Music & podcasts", "Musik & Podcasts"), self.section == Section::Music, Message::Media(MediaMsg::ShowMusic(self.media.audio_tab))),
+            (Line::Search, tr("Search", "Suche"), self.section == Section::Search, Message::Search(SearchMsg::Show)),
+        ]
+    }
+
+    fn start_label(&self) -> &'static str {
+        match self.settings.start_area {
+            store::StartArea::Groups => tr("Groups", "Gruppen"),
+            store::StartArea::Everyone => tr("Everyone", "Alle"),
+            store::StartArea::Circle => tr("My circle", "Mein Kreis"),
+            store::StartArea::Live => tr("Live", "Live"),
+            store::StartArea::Music => tr("Music & podcasts", "Musik & Podcasts"),
+        }
+    }
+
+    /// How wide the column next to the rail is now.
+    pub fn side_width(&self) -> f32 {
+        if self.settings.side_hidden { SLIM } else { SIDE }
+    }
+
+    /// Folds the side column (or opens it again).
+    pub fn side_toggle(&self) -> Element<'_, Message> {
+        let hidden = self.settings.side_hidden;
+        tip(
+            button(icons::line(Line::Sidebar, 17.0)).padding([5, 7]).style(style::ghost).on_press(Message::Ui(UiMsg::ToggleSide)).into(),
+            if hidden { tr("Open the side bar", "Leiste ausklappen") } else { tr("Fold the side bar", "Leiste einklappen") }.to_string(),
+            Some(tr("Ctrl+B", "Strg+B").to_string()),
+        )
+    }
+
+    /// An icon in the folded side column.
+    fn slim_icon<'a>(&self, icon: Line, label: String, selected: bool, n: usize, msg: Message) -> Element<'a, Message> {
+        slim_entry(container(icons::line(icon, 20.0)).center(Length::Fill).into(), label, selected, n, msg)
+    }
+
+    /// The folded side column: icons and faces, the names come as tips. What
+    /// plays and a running call stay in reach at the bottom.
+    pub fn slim_side<'a>(&'a self, col: Column<'a, Message>) -> Element<'a, Message> {
+        let list = iced::widget::scrollable(col.spacing(4).padding([4, 10]).width(SLIM).align_x(Alignment::Center))
+            .direction(iced::widget::scrollable::Direction::Vertical(iced::widget::scrollable::Scrollbar::new().width(0).scroller_width(0)))
+            .height(Length::Fill);
+        let mut foot = Column::new().spacing(4).padding([8, 10]).width(SLIM).align_x(Alignment::Center);
+        if let Some(t) = &self.media.now {
+            let playing = self.media.state.playing;
+            let face = icons::icon(if playing { icons::Icon::Pause } else { icons::Icon::Play }, 18.0, style::look().on_accent);
+            foot = foot.push(tip(
+                button(container(face).center(Length::Fill)).width(36).height(36).padding(0).style(style::play_button).on_press(Message::Media(MediaMsg::Toggle)).into(),
+                t.title.clone(),
+                t.artist.clone(),
+            ));
+        }
+        if self.in_call() {
+            foot = foot.push(self.slim_icon(
+                if self.call.muted { Line::MicOff } else { Line::Mic },
+                tr("Mute (Ctrl+Shift+M)", "Stumm (Strg+Umschalt+M)").into(),
+                self.call.muted,
+                0,
+                Message::Call(crate::call_ui::CallMsg::ToggleMute),
+            ));
+            let hang = button(container(icons::line(Line::PhoneOff, 20.0)).center(Length::Fill)).width(44).height(40).padding(0).style(style::danger_pill).on_press(Message::Call(crate::call_ui::CallMsg::Hangup));
+            foot = foot.push(tip(hang.into(), tr("Hang up", "Auflegen").to_string(), None));
+        }
+        let accounts = matches!(self.menu, Some((Menu::Accounts, _)));
+        let me: Element<'a, Message> = match self.me() {
+            Some(p) => self.avatar_with_presence(&p, 32, self.settings.presence.as_deref().or(Some("online")).filter(|_| self.can_sign())),
+            None => letter_avatar(&[0; 32], "?", 32),
+        };
+        foot = foot.push(slim_entry(
+            container(me).center(Length::Fill).into(),
+            self.me().map(|p| self.name(&p)).unwrap_or_default(),
+            accounts,
+            0,
+            if accounts { Message::CloseMenu } else { Message::OpenAccountMenu },
+        ));
+        let sound = matches!(self.menu, Some((Menu::Audio, _)));
+        foot = foot.push(self.slim_icon(Line::Sound, tr("Microphone and speakers", "Mikrofon und Lautsprecher").into(), sound, 0, if sound { Message::CloseMenu } else { Message::Context(Menu::Audio) }));
+        foot = foot.push(self.slim_icon(Line::Settings, tr("Settings", "Einstellungen").into(), matches!(self.overlay, Some(Overlay::Settings(_))), 0, Message::OpenSettings));
+        container(column![container(self.side_toggle()).center_x(SLIM).padding([12, 0]), kinetic::kinetic(list), container(foot).style(style::fill(style::rail()))])
+            .width(SLIM)
+            .height(Length::Fill)
+            .style(style::panel_bg)
+            .into()
+    }
+
+    /// The folded column of the feeds: pages, then the faces of my circle.
+    fn slim_home(&self) -> Element<'_, Message> {
+        let mut col = Column::new();
+        for (icon, label, selected, msg) in self.home_nav() {
+            col = col.push(self.slim_icon(icon, label.to_string(), selected, 0, msg));
+        }
+        col = col.push(container(space().height(2).width(28)).style(style::fill(style::hover())));
+        for p in self.contacts.as_ref().map(groups::parse_people).unwrap_or_default().into_iter().take(200) {
+            let face = container(self.avatar_with_presence(&p, 32, self.presence(&p))).center(Length::Fill);
+            let selected = self.section == Section::Profile && self.media.profile == Some(p);
+            col = col.push(mouse_area(slim_entry(face.into(), self.name(&p), selected, 0, Message::Media(MediaMsg::ShowProfile(p)))).on_right_press(Message::Context(Menu::User(p))));
+        }
+        self.slim_side(col)
+    }
+
+    fn slim_group<'a>(&'a self, group: &'a GroupRef) -> Element<'a, Message> {
+        let name = |g: &GroupRef| self.metas.get(g).map(|m| m.name.clone()).unwrap_or_else(|| g.id.clone());
+        let face = |g: &GroupRef| -> Element<'a, Message> {
+            let pic: Element<'a, Message> = match self.metas.get(g).and_then(|m| m.picture.as_deref()).and_then(|u| self.picture(Fit::Square, u)) {
+                Some(h) => rounded(h, 32.0, 9.0),
+                None => letter_avatar(g.id.as_bytes(), &name(g), 32),
+            };
+            container(pic).center(Length::Fill).into()
+        };
+        let mut col = Column::new().push(slim_entry(face(group), name(group), false, 0, Message::Ui(UiMsg::GroupInfo(group.clone()))));
+        let page = self.ui.page;
+        let go = |p: GroupPage| Message::Ui(UiMsg::Page(p));
+        col = col
+            .push(self.slim_icon(Line::Chat, tr("Chat", "Chat").into(), page == GroupPage::Chat, 0, go(GroupPage::Chat)))
+            .push(self.slim_icon(Line::Thread, tr("Threads", "Threads").into(), page == GroupPage::Threads, 0, go(GroupPage::Threads)))
+            .push(self.slim_icon(Line::People, tr("Members", "Mitglieder").into(), page == GroupPage::Members, 0, go(GroupPage::Members)));
+        if crate::calls::AVAILABLE {
+            use crate::call_ui::{CallMsg, CallTarget};
+            let here = self.call.target == Some(CallTarget::Room(group.clone()));
+            let msg = if here { Message::Ui(UiMsg::ToggleSide) } else { Message::Call(CallMsg::JoinRoom(group.clone())) };
+            col = col.push(self.slim_icon(Line::Sound, tr("Voice room", "Sprachraum").into(), here, 0, msg));
+        }
+        if self.can_sign() && self.is_admin(group) {
+            col = col.push(self.slim_icon(Line::Settings, tr("Group settings", "Gruppeneinstellungen").into(), false, self.waiting_requests(group).len(), Message::OpenGroupForm(Some(group.clone()))));
+        }
+        let (root, children) = self.channels(group);
+        if !children.is_empty() {
+            col = col.push(container(space().height(2).width(28)).style(style::fill(style::hover())));
+            for c in std::iter::once(root).filter(|r| r != group).chain(children) {
+                let (unread, _) = self.unread(&c);
+                col = col.push(slim_entry(face(&c), name(&c), self.group.as_ref() == Some(&c), unread, Message::OpenGroup(c.clone())));
+            }
+        }
+        // Reading only: joining happens in the open column.
+        if self.can_sign() && !self.is_member(group) {
+            col = col.push(self.slim_icon(Line::Plus, tr("Join group", "Gruppe beitreten").into(), false, 0, Message::Ui(UiMsg::ToggleSide)));
+        }
+        self.slim_side(col)
+    }
+
+    /// The group at the top of this one's family, and its channels.
+    fn channels(&self, group: &GroupRef) -> (GroupRef, Vec<GroupRef>) {
+        let root = GroupRef::new(group.relay.clone(), self.metas.get(group).and_then(|m| m.parent.clone()).unwrap_or_else(|| group.id.clone()));
+        let children =
+            self.metas.get(&root).map(|m| m.children.iter().map(|c| GroupRef::new(group.relay.clone(), c.clone())).filter(|c| self.metas.contains_key(c)).collect()).unwrap_or_default();
+        (root, children)
+    }
+
     /// Left of the home page and the feeds: feeds, friends and saved notes.
     pub fn view_home_side(&self) -> Element<'_, Message> {
+        if self.settings.side_hidden {
+            return self.slim_home();
+        }
         let mut col = Column::new().spacing(4).padding([14, 10]);
-        col = col.push(container(text("Fujin Air").size(13).font(style::MANROPE_BOLD).color(style::muted())).padding([2, 8]));
-        col = col.push(space().height(4));
-        let nav = |icon: &'static str, label: &'static str, selected: bool, msg: Message| -> Element<'_, Message> {
-            button(row![text(icon).size(15), text(label).size(14)].spacing(10).align_y(Alignment::Center))
-                .width(Length::Fill)
-                .padding([7, 10])
-                .style(style::row(selected))
-                .on_press(msg)
-                .into()
-        };
-        col = col.push(nav("🏠", tr("Groups", "Gruppen"), self.section == Section::Home, Message::Ui(UiMsg::ShowHome)));
-        col = col.push(nav(
-            "🌍",
-            tr("Everyone", "Alle"),
-            self.section == Section::Feed && self.feed_tab == crate::feed::Tab::All,
-            Message::FeedTab(crate::feed::Tab::All),
-        ));
-        col = col.push(nav(
-            "💜",
-            tr("My circle", "Mein Kreis"),
-            self.section == Section::Feed && self.feed_tab == crate::feed::Tab::Circle,
-            Message::FeedTab(crate::feed::Tab::Circle),
-        ));
-        col = col.push(nav("🔴", tr("Live", "Live"), self.section == Section::Live, Message::Media(crate::media_ui::MediaMsg::ShowLive)));
-        col = col.push(nav(
-            "🎵",
-            tr("Music & podcasts", "Musik & Podcasts"),
-            self.section == Section::Music,
-            Message::Media(crate::media_ui::MediaMsg::ShowMusic(self.media.audio_tab)),
-        ));
+        col = col.push(
+            row![container(text("Fujin Air").size(13).font(style::MANROPE_BOLD).color(style::muted())).padding([2, 8]).width(Length::Fill), self.side_toggle()].align_y(Alignment::Center),
+        );
+        for (icon, label, selected, msg) in self.home_nav() {
+            col = col.push(
+                button(row![icons::line(icon, 18.0), text(label).size(14)].spacing(10).align_y(Alignment::Center))
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .style(style::row(selected))
+                    .on_press(msg),
+            );
+        }
         col = col.push(space().height(8));
         // Long words ("Gespeichert", "Αποθηκευμένα") get a smaller font, both
         // halves alike, so nothing runs over the edge.
@@ -850,7 +1028,7 @@ impl App {
         let longest = friends.chars().count().max(saved.chars().count());
         let seg_size = if longest <= 10 { 13.0 } else if longest <= 13 { 11.5 } else { 10.5 };
         let seg = move |label: &'static str, t: SideTab| -> Element<'_, Message> {
-            button(container(text(label).size(seg_size).font(style::MANROPE_BOLD).wrapping(text::Wrapping::None)).center_x(Length::Fill))
+            button(container(icons::labelled_bold(label, seg_size)).center_x(Length::Fill))
                 .width(Length::Fill)
                 .padding([7, 4])
                 .style(style::tab(self.ui.side_tab == t))
@@ -921,7 +1099,7 @@ impl App {
                             .spacing(6)
                             .align_y(Alignment::Center),
                         text(match crate::feed::article_title(note) {
-                            Some(title) => format!("📖 {title}"),
+                            Some(title) => title,
                             None => excerpt(&self.plain_text(&note.content), 90),
                         })
                         .size(12)
@@ -943,7 +1121,7 @@ impl App {
             }
         }
         container(column![kinetic::kinetic(vscroll(col).height(Length::Fill)), self.view_mini_player(), self.view_call_panel(), self.view_footer()])
-            .width(260)
+            .width(SIDE)
             .height(Length::Fill)
             .style(style::panel_bg)
             .into()
@@ -951,12 +1129,12 @@ impl App {
 
     /// The home page: my groups and groups to discover, as cards.
     pub fn view_home(&self) -> Element<'_, Message> {
-        let head = page_header("🏠", tr("Home", "Start"), row![].into());
+        let head = page_header(Line::People, tr("Groups", "Gruppen"), row![].into());
         let mut col = Column::new().spacing(16).padding([24, 28]).max_width(1100);
         let mut actions = row![].spacing(8).align_y(Alignment::Center);
-        actions = actions.push(button(text(tr("🔗 Join group", "🔗 Gruppe beitreten")).size(14).font(style::MANROPE_BOLD)).padding([9, 16]).style(style::ghost_box).on_press(Message::Ui(UiMsg::JoinGroup)));
+        actions = actions.push(button(icons::labelled_bold(tr("🔗 Join group", "🔗 Gruppe beitreten"), 14.0)).padding([9, 16]).style(style::ghost_box).on_press(Message::Ui(UiMsg::JoinGroup)));
         if self.can_sign() {
-            actions = actions.push(button(text(tr("+ Create group", "+ Gruppe erstellen")).size(14).font(style::MANROPE_BOLD)).padding([9, 16]).style(style::pill).on_press(Message::OpenGroupForm(None)));
+            actions = actions.push(button(icons::labelled_bold(tr("+ Create group", "+ Gruppe erstellen"), 14.0)).padding([9, 16]).style(style::pill).on_press(Message::OpenGroupForm(None)));
         }
         col = col.push(
             row![
@@ -970,8 +1148,8 @@ impl App {
             ]
             .align_y(Alignment::Center),
         );
-        let tab = |icon: &'static str, label: &'static str, t: HomeTab| -> Element<'_, Message> {
-            button(container(text(format!("{icon} {label}")).size(14).font(style::MANROPE_BOLD)).center_x(Length::Fill))
+        let tab = |icon: Line, label: &'static str, t: HomeTab| -> Element<'_, Message> {
+            button(container(row![icons::line(icon, 17.0), text(label).size(14).font(style::MANROPE_BOLD)].spacing(7).align_y(Alignment::Center)).center_x(Length::Fill))
                 .width(Length::Fill)
                 .padding([9, 8])
                 .style(style::tab(self.ui.home_tab == t))
@@ -981,11 +1159,11 @@ impl App {
         col = col.push(
             container(
                 row![
-                    tab("💬", tr("My groups", "Meine Gruppen"), HomeTab::Mine),
-                    tab("👥", tr("From friends", "Von Freunden"), HomeTab::Friends),
-                    tab("👍", tr("Recommended", "Empfohlen"), HomeTab::Recommended),
-                    tab("🛰", tr("Relays", "Relays"), HomeTab::Relays),
-                    tab("👤", tr("People", "Leute"), HomeTab::People),
+                    tab(Line::Chat, tr("My groups", "Meine Gruppen"), HomeTab::Mine),
+                    tab(Line::People, tr("From friends", "Von Freunden"), HomeTab::Friends),
+                    tab(Line::ThumbUp, tr("Recommended", "Empfohlen"), HomeTab::Recommended),
+                    tab(Line::Relays, tr("Relays", "Relays"), HomeTab::Relays),
+                    tab(Line::Account, tr("People", "Leute"), HomeTab::People),
                 ]
                 .spacing(4),
             )
@@ -994,11 +1172,11 @@ impl App {
         );
         if self.ui.home_tab == HomeTab::People {
             col = col.push(self.view_people_page());
-            let body = kinetic::kinetic(vscroll(container(col).center_x(Length::Fill)).height(Length::Fill));
+            let body = kinetic::kinetic(crate::page_scroll(Section::Home, container(col).center_x(Length::Fill)));
             return container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into();
         }
         col = col.push(
-            text_input(tr("🔍  Filter groups", "🔍  Gruppen filtern"), &self.ui.home_filter)
+            text_input(tr("Filter groups", "Gruppen filtern"), &self.ui.home_filter)
                 .on_input(|s| Message::Ui(UiMsg::HomeFilter(s)))
                 .padding(12)
                 .style(style::input),
@@ -1065,7 +1243,7 @@ impl App {
             let cards: Vec<Element<'_, Message>> = cards.into_iter().map(|(g, friends)| self.group_card(g, friends)).collect();
             col = col.push(Row::with_children(cards).spacing(14).wrap().vertical_spacing(14));
         }
-        let body = kinetic::kinetic(vscroll(container(col).center_x(Length::Fill)).height(Length::Fill));
+        let body = kinetic::kinetic(crate::page_scroll(Section::Home, container(col).center_x(Length::Fill)));
         container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
@@ -1077,7 +1255,7 @@ impl App {
             let host = relay.trim_start_matches("wss://").to_string();
             let icon: Element<'_, Message> = match info.and_then(|i| i.icon.as_deref()).and_then(|u| self.picture(Fit::Square, u)) {
                 Some(h) => rounded(h, 18.0, 5.0),
-                None => text("🛰").size(13).into(),
+                None => icons::line(Line::Relays, 15.0).into(),
             };
             let count = self.metas.keys().filter(|g| &g.relay == relay).count();
             let label = info.and_then(|i| i.name.clone()).unwrap_or_else(|| host.clone());
@@ -1144,7 +1322,7 @@ impl App {
         let info = self.relay_info.get(&g.relay);
         let relay_icon: Element<'a, Message> = match info.and_then(|i| i.icon.as_deref()).and_then(|u| self.picture(Fit::Square, u)) {
             Some(h) => rounded(h, 14.0, 4.0),
-            None => text("🛰").size(10).into(),
+            None => icons::line(Line::Relays, 13.0).into(),
         };
         let (unread, mentions) = self.unread(&g);
         let mut top = row![picture, column![title, people_row].spacing(4).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
@@ -1169,6 +1347,9 @@ impl App {
 
     pub fn view_group_side(&self) -> Element<'_, Message> {
         let Some(group) = &self.group else { return self.view_home_side() };
+        if self.settings.side_hidden {
+            return self.slim_group(group);
+        }
         let meta = self.metas.get(group);
         let name = meta.map(|m| m.name.clone()).unwrap_or_else(|| group.id.clone());
         let picture: Element<'_, Message> = match meta.and_then(|m| m.picture.as_deref()).and_then(|u| self.picture(Fit::Square, u)) {
@@ -1178,7 +1359,7 @@ impl App {
         let info = self.relay_info.get(&group.relay);
         let relay_icon: Element<'_, Message> = match info.and_then(|i| i.icon.as_deref()).and_then(|u| self.picture(Fit::Square, u)) {
             Some(h) => rounded(h, 14.0, 4.0),
-            None => text("🛰").size(10).into(),
+            None => icons::line(Line::Relays, 13.0).into(),
         };
         let banner = button(
             row![
@@ -1200,10 +1381,11 @@ impl App {
         .padding([14, 14])
         .style(style::banner(group.id.as_bytes()))
         .on_press(Message::Ui(UiMsg::GroupInfo(group.clone())));
+        let banner = iced::widget::stack![banner, container(self.side_toggle()).align_right(Length::Fill).padding([4, 4])].height(88);
 
         let mut col = Column::new().spacing(2).padding([10, 8]);
-        let nav = |icon: &'static str, label: String, selected: bool, msg: Message| -> Element<'_, Message> {
-            button(row![text(icon).size(15), text(label).size(14)].spacing(10).align_y(Alignment::Center))
+        let nav = |icon: Line, label: String, selected: bool, msg: Message| -> Element<'_, Message> {
+            button(row![icons::line(icon, 18.0), text(label).size(14)].spacing(10).align_y(Alignment::Center))
                 .width(Length::Fill)
                 .padding([7, 10])
                 .style(style::row(selected))
@@ -1211,24 +1393,21 @@ impl App {
                 .into()
         };
         let page = self.ui.page;
-        col = col.push(nav("💬", tr("Chat", "Chat").into(), page == GroupPage::Chat, Message::Ui(UiMsg::Page(GroupPage::Chat))));
+        col = col.push(nav(Line::Chat, tr("Chat", "Chat").into(), page == GroupPage::Chat, Message::Ui(UiMsg::Page(GroupPage::Chat))));
         let threads = self.ui.threads.get(group).map(Vec::len).unwrap_or(0);
         let label = if threads > 0 { format!("{} · {threads}", tr("Threads", "Threads")) } else { tr("Threads", "Threads").into() };
-        col = col.push(nav("🧵", label, page == GroupPage::Threads, Message::Ui(UiMsg::Page(GroupPage::Threads))));
+        col = col.push(nav(Line::Thread, label, page == GroupPage::Threads, Message::Ui(UiMsg::Page(GroupPage::Threads))));
         let members = self.members.get(group).map(|(_, l)| l.len()).unwrap_or(0);
-        col = col.push(nav("👥", format!("{} · {members}", tr("Members", "Mitglieder")), page == GroupPage::Members, Message::Ui(UiMsg::Page(GroupPage::Members))));
+        col = col.push(nav(Line::People, format!("{} · {members}", tr("Members", "Mitglieder")), page == GroupPage::Members, Message::Ui(UiMsg::Page(GroupPage::Members))));
         col = col.push(self.voice_room_entry(group));
         if self.can_sign() && self.is_admin(group) {
             let waiting = self.waiting_requests(group).len();
             let label = if waiting > 0 { format!("{} · {waiting}", tr("Group settings", "Gruppeneinstellungen")) } else { tr("Group settings", "Gruppeneinstellungen").into() };
-            col = col.push(nav("⚙", label, false, Message::OpenGroupForm(Some(group.clone()))));
+            col = col.push(nav(Line::Settings, label, false, Message::OpenGroupForm(Some(group.clone()))));
         }
         // Channels: subgroups of this group (or of its parent).
         let parent_id = meta.and_then(|m| m.parent.clone());
-        let family_root = parent_id.clone().unwrap_or_else(|| group.id.clone());
-        let root = GroupRef::new(group.relay.clone(), family_root);
-        let children: Vec<GroupRef> =
-            self.metas.get(&root).map(|m| m.children.iter().map(|c| GroupRef::new(group.relay.clone(), c.clone())).filter(|c| self.metas.contains_key(c)).collect()).unwrap_or_default();
+        let (root, children) = self.channels(group);
         if !children.is_empty() {
             col = col.push(space().height(8)).push(section(tr("CHANNELS", "KANÄLE")));
             if parent_id.is_some() {
@@ -1258,7 +1437,7 @@ impl App {
             }
         }
         container(column![banner, kinetic::kinetic(vscroll(col).height(Length::Fill)), self.view_mini_player(), self.view_call_panel(), self.view_footer()])
-            .width(260)
+            .width(SIDE)
             .height(Length::Fill)
             .style(style::panel_bg)
             .into()
@@ -1268,11 +1447,11 @@ impl App {
         let name = self.metas.get(g).map(|m| m.name.clone()).unwrap_or_else(|| g.id.clone());
         let selected = self.group.as_ref() == Some(g);
         let (unread, mentions) = self.unread(g);
-        let mut label = text(format!("{} {name}", if parent { "↰" } else { "#" })).size(14).wrapping(text::Wrapping::None);
+        let mut label = text(name).size(14).wrapping(text::Wrapping::None);
         if unread > 0 {
             label = label.font(style::MANROPE_BOLD);
         }
-        let mut r = row![clip1(label)].align_y(Alignment::Center);
+        let mut r = row![icons::line(if parent { Line::ChevronLeft } else { Line::Tag }, 15.0), clip1(label)].spacing(8).align_y(Alignment::Center);
         if mentions > 0 {
             r = r.push(badge(mentions, true));
         } else if unread > 0 {
@@ -1292,8 +1471,8 @@ impl App {
         let member = self.is_member(group);
         let dot: Element<'a, Message> = if member { container(space().width(8).height(8)).style(style::online).into() } else { space().width(0).into() };
         let about = meta.and_then(|m| m.about.clone()).map(|a| a.lines().next().unwrap_or("").to_string()).unwrap_or_default();
-        let icon = |glyph: &'static str, tipline: &'static str, active: bool, msg: Message| -> Element<'a, Message> {
-            tip_below(button(text(glyph).size(16)).padding([6, 9]).style(style::row(active)).on_press(msg).into(), tipline.to_string())
+        let icon = |icon: Line, tipline: &'static str, active: bool, msg: Message| -> Element<'a, Message> {
+            tip_below(button(icons::line(icon, 18.0)).padding([6, 9]).style(style::row(active)).on_press(msg).into(), tipline.to_string())
         };
         let mut tools = row![].spacing(2).align_y(Alignment::Center);
         if !member && self.can_sign() && !self.pending_join.contains(group) {
@@ -1301,10 +1480,10 @@ impl App {
             tools = tools.push(space().width(6));
         }
         tools = tools.push(self.voice_header_button(group));
-        tools = tools.push(icon("🔍", tr("Search messages (Ctrl+F)", "Nachrichten suchen (Strg+F)"), self.ui.search.is_some(), Message::Ui(UiMsg::Search(if self.ui.search.is_some() { None } else { Some(String::new()) }))));
-        tools = tools.push(icon("🔗", tr("Copy group link", "Gruppen-Link kopieren"), false, Message::CopyCode));
-        tools = tools.push(icon("ⓘ", tr("Group info", "Gruppeninfo"), matches!(self.overlay, Some(Overlay::GroupInfo(_))), Message::Ui(UiMsg::GroupInfo(group.clone()))));
-        tools = tools.push(icon("👥", tr("Show or hide members", "Mitglieder zeigen/verbergen"), !self.ui.hide_members, Message::Ui(UiMsg::ToggleMembers)));
+        tools = tools.push(icon(Line::Search, tr("Search messages (Ctrl+F)", "Nachrichten suchen (Strg+F)"), self.ui.search.is_some(), Message::Ui(UiMsg::Search(if self.ui.search.is_some() { None } else { Some(String::new()) }))));
+        tools = tools.push(icon(Line::Link, tr("Copy group link", "Gruppen-Link kopieren"), false, Message::CopyCode));
+        tools = tools.push(icon(Line::Info, tr("Group info", "Gruppeninfo"), matches!(self.overlay, Some(Overlay::GroupInfo(_))), Message::Ui(UiMsg::GroupInfo(group.clone()))));
+        tools = tools.push(icon(Line::People, tr("Show or hide members", "Mitglieder zeigen/verbergen"), !self.ui.hide_members, Message::Ui(UiMsg::ToggleMembers)));
         let head = row![
             picture,
             text(name).size(16).font(style::MANROPE_BOLD),
@@ -1334,9 +1513,9 @@ impl App {
                             .padding(8)
                             .style(style::input),
                         text(count).size(12).color(style::muted()),
-                        button(text("▲").size(12)).padding([6, 9]).style(style::ghost).on_press(Message::Ui(UiMsg::SearchStep(-1))),
-                        button(text("▼").size(12)).padding([6, 9]).style(style::ghost).on_press(Message::Ui(UiMsg::SearchStep(1))),
-                        button(text("✕").size(12)).padding([6, 9]).style(style::ghost).on_press(Message::Ui(UiMsg::Search(None))),
+                        button(icons::line(Line::Top, 14.0)).padding([6, 9]).style(style::ghost).on_press(Message::Ui(UiMsg::SearchStep(-1))),
+                        button(icons::line(Line::Down, 14.0)).padding([6, 9]).style(style::ghost).on_press(Message::Ui(UiMsg::SearchStep(1))),
+                        button(icons::line(Line::Close, 14.0)).padding([6, 9]).style(style::ghost).on_press(Message::Ui(UiMsg::Search(None))),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -1361,7 +1540,7 @@ impl App {
         };
         let head = row![
             text(tr("Group info", "Gruppeninfo")).size(18).font(style::MANROPE_BOLD).width(Length::Fill),
-            button(text("✕").size(14)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
+            button(icons::line(Line::Close, 16.0)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
         ]
         .align_y(Alignment::Center);
         let banner = container(picture).center_x(Length::Fill).center_y(110).style(style::banner_box(g.id.as_bytes()));
@@ -1409,7 +1588,7 @@ impl App {
         let info = self.relay_info.get(&g.relay);
         let relay_icon: Element<'a, Message> = match info.and_then(|i| i.icon.as_deref()).and_then(|u| self.picture(Fit::Square, u)) {
             Some(h) => rounded(h, 18.0, 5.0),
-            None => text("🛰").size(12).into(),
+            None => icons::line(Line::Relays, 14.0).into(),
         };
         col = col.push(section(tr("RELAY", "RELAY"))).push(
             row![relay_icon, text(g.relay.trim_start_matches("wss://").to_string()).size(14), space().width(Length::Fill), button(text(tr("Copy link", "Link kopieren")).size(12)).padding([4, 10]).style(style::ghost).on_press(Message::CopyText(g.code()))]
@@ -1444,21 +1623,21 @@ impl App {
         }
         let mut foot = row![].spacing(8).align_y(Alignment::Center);
         if self.can_sign() && self.is_member(g) {
-            foot = foot.push(button(text(tr("⎋ Leave group", "⎋ Gruppe verlassen")).size(14).color(style::danger())).padding([8, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::LeaveGroup(g.clone()))));
+            foot = foot.push(button(icons::labelled_in(tr("⎋ Leave group", "⎋ Gruppe verlassen"), 14.0, style::danger())).padding([8, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::LeaveGroup(g.clone()))));
         }
         if self.can_sign() && self.is_admin(g) {
             foot = foot.push(space().width(Length::Fill));
-            foot = foot.push(button(text(tr("⚙ Settings", "⚙ Einstellungen")).size(13)).padding([8, 12]).style(style::ghost_box).on_press(Message::OpenGroupForm(Some(g.clone()))));
+            foot = foot.push(button(icons::labelled(tr("⚙ Settings", "⚙ Einstellungen"), 13.0)).padding([8, 12]).style(style::ghost_box).on_press(Message::OpenGroupForm(Some(g.clone()))));
         }
         col = col.push(foot);
         container(kinetic::kinetic(vscroll(col).height(Length::Shrink))).padding(20).max_height(self.layout_height() - 60.0).style(style::dialog).into()
     }
 
     pub fn view_add_group(&self) -> Element<'_, Message> {
-        let big = |icon: &'static str, title: &'static str, hint: &'static str, msg: Option<Message>| -> Element<'_, Message> {
+        let big = |icon: Line, title: &'static str, hint: &'static str, msg: Option<Message>| -> Element<'_, Message> {
             button(
                 column![
-                    container(text(icon).size(26)).center(56).style(style::soft_box),
+                    container(icons::line_in(icon, 27.0, style::lilac())).center(56).style(style::soft_box),
                     text(title).size(17).font(style::MANROPE_BOLD),
                     text(hint).size(13).color(style::muted()).align_x(iced::alignment::Horizontal::Center),
                 ]
@@ -1475,13 +1654,13 @@ impl App {
             text(tr("Add group", "Gruppe hinzufügen")).size(20).font(style::MANROPE_BOLD),
             text(tr("How do you want to start?", "Wie möchtest du starten?")).size(13).color(style::muted()),
             big(
-                "🔗",
+                Line::Link,
                 tr("Join a group", "Einer Gruppe beitreten"),
                 tr("Use an invite link, naddr, or ID to join a group that already exists.", "Mit Einladungslink, naddr oder ID einer bestehenden Gruppe beitreten."),
                 Some(Message::Ui(UiMsg::JoinGroup)),
             ),
             big(
-                "👥",
+                Line::People,
                 tr("Create a group", "Gruppe erstellen"),
                 tr("Create a moderated group from scratch, hosted on a groups relay.", "Eine moderierte Gruppe neu anlegen, auf einem Gruppen-Relay."),
                 self.can_sign().then_some(Message::OpenGroupForm(None)),
@@ -1496,7 +1675,7 @@ impl App {
         let mut col = column![
             row![
                 text(tr("Join a group", "Einer Gruppe beitreten")).size(20).font(style::MANROPE_BOLD).width(Length::Fill),
-                button(text("✕").size(14)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
+                button(icons::line(Line::Close, 16.0)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
             ]
             .align_y(Alignment::Center),
             text(tr(
@@ -1538,26 +1717,38 @@ impl App {
     /* -------------------------------------------------------------- */
 
     pub fn view_notif_side(&self) -> Element<'_, Message> {
-        let mut col = Column::new().spacing(2).padding([12, 8]);
         let f = self.ui.notif_filter;
         let count = |filter: NotifFilter| self.ui.notifs.iter().filter(|n| n.at > self.ui.notif_read && filter_ok(filter, &n.kind)).count();
-        let entry = |icon: &'static str, label: &'static str, filter: NotifFilter| -> Element<'_, Message> {
+        let filters = [
+            (Line::Bell, tr("All", "Alle"), NotifFilter::All),
+            (Line::Mention, tr("Mentions", "Erwähnungen"), NotifFilter::Mentions),
+            (Line::Reply, tr("Replies", "Antworten"), NotifFilter::Replies),
+            (Line::Reactions, tr("Reactions & zaps", "Reaktionen & Zaps"), NotifFilter::Reactions),
+            (Line::Mail, tr("Messages", "Nachrichten"), NotifFilter::Messages),
+        ];
+        if self.settings.side_hidden {
+            let mut slim = Column::new();
+            for (icon, label, filter) in filters {
+                slim = slim.push(self.slim_icon(icon, label.to_string(), f == filter, count(filter), Message::Ui(UiMsg::NotifFilter(filter))));
+            }
+            return self.slim_side(slim);
+        }
+        let mut col = Column::new().spacing(2).padding([12, 8]);
+        col = col.push(row![container(text(tr("Notifications", "Benachrichtigungen")).font(style::MANROPE_BOLD).size(14)).padding([2, 8]).width(Length::Fill), self.side_toggle()].align_y(Alignment::Center));
+        let entry = |icon: Line, label: &'static str, filter: NotifFilter| -> Element<'_, Message> {
             let n = count(filter);
-            let mut r = row![text(icon).size(15), text(label).size(14).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+            let mut r = row![icons::line(icon, 18.0), text(label).size(14).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
             if n > 0 {
                 r = r.push(badge(n, false));
             }
             button(r).width(Length::Fill).padding([7, 10]).style(style::row(f == filter)).on_press(Message::Ui(UiMsg::NotifFilter(filter))).into()
         };
-        col = col
-            .push(entry("🔔", tr("All", "Alle"), NotifFilter::All))
-            .push(entry("@", tr("Mentions", "Erwähnungen"), NotifFilter::Mentions))
-            .push(entry("↩", tr("Replies", "Antworten"), NotifFilter::Replies))
-            .push(entry("😊", tr("Reactions & zaps", "Reaktionen & Zaps"), NotifFilter::Reactions))
-            .push(entry("✉", tr("Messages", "Nachrichten"), NotifFilter::Messages));
+        for (icon, label, filter) in filters {
+            col = col.push(entry(icon, label, filter));
+        }
         col = col.push(
             container(
-                row![text("✓").size(15), text(tr("Unread only", "Nur ungelesen")).size(14).width(Length::Fill), toggler(self.ui.notif_unread_only).on_toggle(|on| Message::Ui(UiMsg::NotifUnread(on)))]
+                row![icons::line(Line::Check, 17.0), text(tr("Unread only", "Nur ungelesen")).size(14).width(Length::Fill), toggler(self.ui.notif_unread_only).on_toggle(|on| Message::Ui(UiMsg::NotifUnread(on)))]
                     .spacing(10)
                     .align_y(Alignment::Center),
             )
@@ -1565,7 +1756,7 @@ impl App {
         );
         col = col.push(space().height(8)).push(section(tr("GROUPS", "GRUPPEN")));
         col = col.push(
-            button(row![text("👥").size(15), text(tr("All groups", "Alle Gruppen")).size(14)].spacing(10).align_y(Alignment::Center))
+            button(row![icons::line(Line::People, 17.0), text(tr("All groups", "Alle Gruppen")).size(14)].spacing(10).align_y(Alignment::Center))
                 .width(Length::Fill)
                 .padding([7, 10])
                 .style(style::row(self.ui.notif_group.is_none()))
@@ -1574,9 +1765,12 @@ impl App {
         for g in &self.saved {
             let name = self.metas.get(g).map(|m| m.name.clone()).unwrap_or_else(|| g.id.clone());
             let muted = self.notify_level(g) == NotifyLevel::Muted;
-            let label = if muted { format!("{name} 🔕") } else { name };
+            let mut line = row![clip1(text(name).size(14).wrapping(text::Wrapping::None))].align_y(Alignment::Center);
+            if muted {
+                line = line.push(icons::line_in(Line::BellOff, 14.0, style::muted()));
+            }
             col = col.push(
-                button(clip1(text(label).size(14).wrapping(text::Wrapping::None)))
+                button(line)
                     .width(Length::Fill)
                     .padding([6, 10])
                     .style(style::row(self.ui.notif_group.as_ref() == Some(g)))
@@ -1584,7 +1778,7 @@ impl App {
             );
         }
         container(column![kinetic::kinetic(vscroll(col).height(Length::Fill)), self.view_mini_player(), self.view_call_panel(), self.view_footer()])
-            .width(260)
+            .width(SIDE)
             .height(Length::Fill)
             .style(style::panel_bg)
             .into()
@@ -1592,8 +1786,8 @@ impl App {
 
     pub fn view_notifications(&self) -> Element<'_, Message> {
         let right: Element<'_, Message> =
-            button(text(tr("✓ Mark all as read", "✓ Alle als gelesen markieren")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::MarkAllRead)).into();
-        let head = page_header("🔔", tr("Notifications", "Benachrichtigungen"), right);
+            button(icons::labelled(tr("✓ Mark all as read", "✓ Alle als gelesen markieren"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::MarkAllRead)).into();
+        let head = page_header(Line::Bell, tr("Notifications", "Benachrichtigungen"), right);
         let list: Vec<&Notif> = self
             .ui
             .notifs
@@ -1610,14 +1804,14 @@ impl App {
         for n in list {
             col = col.push(self.notif_row(n));
         }
-        let body = kinetic::kinetic(vscroll(container(col).center_x(Length::Fill)).height(Length::Fill));
+        let body = kinetic::kinetic(crate::page_scroll(Section::Notifications, container(col).center_x(Length::Fill)));
         container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
     fn notif_row<'a>(&'a self, n: &'a Notif) -> Element<'a, Message> {
         let unread = n.at > self.ui.notif_read;
         let icon = match &n.kind {
-            NotifKind::Mention | NotifKind::FeedMention => "@".to_string(),
+            NotifKind::Mention | NotifKind::FeedMention => "@ ".to_string(),
             NotifKind::Reply | NotifKind::FeedReply => "↩".to_string(),
             NotifKind::Reaction(g) | NotifKind::FeedReaction(g) => {
                 if g.starts_with(':') {
@@ -1629,6 +1823,10 @@ impl App {
             NotifKind::Message => "✉".to_string(),
             NotifKind::Repost => "🔁".to_string(),
             NotifKind::Zap(_) => "⚡".to_string(),
+        };
+        let face: Element<'a, Message> = match &n.kind {
+            NotifKind::Reaction(_) | NotifKind::FeedReaction(_) => text(icon).size(16).into(),
+            _ => icons::labelled_in(icon, 15.0, style::lilac()).into(),
         };
         let place = match &n.group {
             Some(g) => format!(" {} #{}", tr("in", "in"), self.metas.get(g).map(|m| m.name.clone()).unwrap_or_else(|| g.id.clone())),
@@ -1651,7 +1849,7 @@ impl App {
         let dot: Element<'a, Message> = if unread { container(space().width(8).height(8)).style(style::unread_dot).into() } else { space().width(8).into() };
         let r = row![
             dot,
-            container(text(icon).size(16)).center(30),
+            container(face).center(30),
             self.avatar(&n.from, 36),
             lines,
             text(short_age(n.at)).size(12).color(style::muted()),
@@ -1675,11 +1873,11 @@ impl App {
             return self.view_group_thread(root);
         }
         let right: Element<'_, Message> = if self.can_sign() && self.is_member(group) {
-            button(text(tr("+ New thread", "+ Neuer Thread")).size(13).font(style::MANROPE_BOLD)).padding([7, 14]).style(style::pill).on_press(Message::Ui(UiMsg::NewThread(!self.ui.new_thread))).into()
+            button(icons::labelled_bold(tr("+ New thread", "+ Neuer Thread"), 13.0)).padding([7, 14]).style(style::pill).on_press(Message::Ui(UiMsg::NewThread(!self.ui.new_thread))).into()
         } else {
             row![].into()
         };
-        let head = page_header("🧵", tr("Threads", "Threads"), right);
+        let head = page_header(Line::Thread, tr("Threads", "Threads"), right);
         let mut col = Column::new().spacing(6).padding([14, 22]);
         if self.ui.new_thread {
             col = col.push(
@@ -1729,8 +1927,8 @@ impl App {
     }
 
     fn view_group_thread<'a>(&'a self, root: &'a Event) -> Element<'a, Message> {
-        let back: Element<'a, Message> = button(text(tr("← All threads", "← Alle Threads")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::OpenThread(None))).into();
-        let head = page_header("🧵", tr("Thread", "Thread"), back);
+        let back: Element<'a, Message> = button(icons::labelled(tr("← All threads", "← Alle Threads"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Ui(UiMsg::OpenThread(None))).into();
+        let head = page_header(Line::Thread, tr("Thread", "Thread"), back);
         let mut col = Column::new().spacing(10).padding([16, 24]);
         col = col.push(text(thread_title(root)).size(24).font(style::MANROPE_BOLD));
         col = col.push(self.post_block(root));
@@ -1740,7 +1938,7 @@ impl App {
         for c in comments.iter().filter(|c| !self.muted.contains(&c.pubkey)) {
             col = col.push(self.post_block(c));
         }
-        let body = kinetic::kinetic(vscroll(col).anchor_bottom().height(Length::Fill));
+        let body = kinetic::chat(vscroll(col).anchor_bottom().height(Length::Fill));
         let input = crate::draft::editor(&self.ui.comment, "thread_comment", tr("Reply to the thread", "Im Thread antworten"), (self.can_sign() && !self.ui.posting).then_some(comment_action as fn(_) -> _), Message::Ui(UiMsg::SendComment), 12);
         let composer = container(row![input, crate::draft::enter_switch(Message::ToggleEnter)].spacing(6).align_y(Alignment::Center)).padding([10, 18]);
         container(column![head, body, composer]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
@@ -1758,7 +1956,7 @@ impl App {
                 row![
                     author,
                     text(time_label(e.created_at)).size(12).color(style::muted()),
-                    button(text("🌐").size(11)).padding([0, 5]).style(style::ghost).on_press(Message::Translate(e.id, e.content.clone())),
+                    button(icons::line(Line::World, 13.0)).padding([0, 5]).style(style::ghost).on_press(Message::Translate(e.id, e.content.clone())),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -1793,7 +1991,7 @@ impl App {
         let Some(group) = &self.group else { return space().into() };
         let mut col = Column::new().spacing(3).padding([12, 12]);
         col = col.push(
-            text_input(tr("🔍  Search members", "🔍  Mitglieder suchen"), &self.ui.member_filter)
+            text_input(tr("Search members", "Mitglieder suchen"), &self.ui.member_filter)
                 .on_input(|s| Message::Ui(UiMsg::MemberFilter(s)))
                 .padding(8)
                 .style(style::input),
@@ -1840,7 +2038,7 @@ impl App {
 
     pub fn view_members_page(&self) -> Element<'_, Message> {
         let members = self.group.as_ref().and_then(|g| self.members.get(g)).map(|(_, l)| l.len()).unwrap_or(0);
-        let head = page_header("👥", tr("Members", "Mitglieder"), text(members.to_string()).size(14).color(style::muted()).into());
+        let head = page_header(Line::People, tr("Members", "Mitglieder"), text(members.to_string()).size(14).color(style::muted()).into());
         container(column![head, container(self.members_list(true)).max_width(760)]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
@@ -1854,6 +2052,9 @@ impl App {
         let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
         if hit(tr("Home", "Start")) {
             out.push((format!("🏠 {}", tr("Home", "Start")), Jump::Home));
+        }
+        if hit(tr("Groups", "Gruppen")) {
+            out.push((format!("👥 {}", tr("Groups", "Gruppen")), Jump::Groups));
         }
         if hit(tr("Notifications", "Benachrichtigungen")) {
             out.push((format!("🔔 {}", tr("Notifications", "Benachrichtigungen")), Jump::Notifications));
@@ -1881,6 +2082,11 @@ impl App {
             }
         }
         out.truncate(14);
+        // The last line takes the words to the search page.
+        if q.chars().count() >= 2 {
+            let words = self.ui.switcher.trim().to_string();
+            out.push((format!("🔍 {} {words}", tr("Search everywhere:", "Überall suchen:")), Jump::Search(words)));
+        }
         out
     }
 
@@ -1897,7 +2103,7 @@ impl App {
         );
         for (i, (label, jump)) in self.switcher_hits().into_iter().enumerate() {
             col = col.push(
-                button(clip1(text(label).size(14).wrapping(text::Wrapping::None)))
+                button(container(icons::labelled(label, 14.0)).clip(true).width(Length::Fill))
                     .width(Length::Fill)
                     .padding([8, 12])
                     .style(style::row(i == 0))
@@ -1909,7 +2115,12 @@ impl App {
     }
 
     pub fn view_shortcuts(&self) -> Element<'_, Message> {
-        let keys: [(&str, &str); 16] = [
+        let keys: [(&str, &str); 21] = [
+            ("Ctrl + Shift + F", tr("Search everything", "Alles durchsuchen")),
+            ("Ctrl + B", tr("Fold or open the side bar", "Leiste ein- oder ausklappen")),
+            ("Ctrl + Shift + R", tr("Red night light on / off", "Rotes Nachtlicht an / aus")),
+            ("Home", tr("Back to the top of a list", "Zurück an den Anfang einer Liste")),
+            ("End", tr("To the newest message in a chat", "Zur neuesten Nachricht im Chat")),
             ("F11", tr("Video fullscreen (while a video plays)", "Video-Vollbild (während ein Video läuft)")),
             ("Ctrl + Shift + S", tr("Snip a part of the window into the chat", "Ausschnitt des Fensters in den Chat")),
             ("Ctrl + K", tr("Quick switcher: groups, DMs, pages", "Schnellwechsler: Gruppen, DMs, Seiten")),
@@ -1931,7 +2142,7 @@ impl App {
         col = col.push(
             row![
                 text(tr("Keyboard shortcuts", "Tastenkürzel")).size(20).font(style::MANROPE_BOLD).width(Length::Fill),
-                button(text("✕").size(14)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
+                button(icons::line(Line::Close, 16.0)).padding([4, 9]).style(style::ghost).on_press(Message::CloseOverlay),
             ]
             .align_y(Alignment::Center),
         );
@@ -1951,14 +2162,21 @@ impl App {
 /* ------------------------------------------------------------------ */
 
 /// The page title bar above home, notifications, threads.
-pub fn page_header<'a>(icon: &'a str, title: &'a str, right: Element<'a, Message>) -> Element<'a, Message> {
-    container(row![text(icon).size(16), text(title).size(16).font(style::MANROPE_BOLD).width(Length::Fill), right].spacing(10).align_y(Alignment::Center))
+pub fn page_header<'a>(icon: Line, title: &'a str, right: Element<'a, Message>) -> Element<'a, Message> {
+    container(row![icons::line(icon, 19.0), text(title).size(16).font(style::MANROPE_BOLD).width(Length::Fill), right].spacing(10).align_y(Alignment::Center))
         .padding([10, 18])
         .height(52)
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .style(style::header_bg)
         .into()
+}
+
+/// One square of the folded side column.
+pub fn slim_entry<'a>(face: Element<'a, Message>, label: String, selected: bool, n: usize, msg: Message) -> Element<'a, Message> {
+    let b: Element<'a, Message> = button(face).width(44).height(40).padding(0).style(style::row(selected)).on_press(msg).into();
+    let b = if n == 0 { b } else { iced::widget::stack![b, container(badge(n, true)).align_right(44).align_bottom(40)].into() };
+    tip(b, label, None)
 }
 
 fn tip<'a>(content: Element<'a, Message>, title: String, sub: Option<String>) -> Element<'a, Message> {

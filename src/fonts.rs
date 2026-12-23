@@ -40,6 +40,22 @@ pub fn use_bitmap_emoji() {
     }
 }
 
+/// The reading option "Serif" needs a real one: the renderer's own guess
+/// (Times New Roman) is missing on most Linux systems, and it then takes any
+/// font at all. The first of these that is installed with a bold face of its
+/// own (a variable font counts as regular only, bold words would switch font).
+pub fn use_real_serif() {
+    const SERIFS: [&str; 9] =
+        ["Noto Serif", "Georgia", "Source Serif 4", "Libertinus Serif", "Liberation Serif", "DejaVu Serif", "Cambria", "Times New Roman", "FreeSerif"];
+    let Ok(mut fonts) = font_system().write() else { return };
+    let db = fonts.raw().db_mut();
+    let has = |s: &str, weight| db.faces().any(|f| f.weight == weight && f.families.iter().any(|(name, _)| name == s));
+    let found = SERIFS.into_iter().find(|s| has(s, fontdb::Weight::NORMAL) && has(s, fontdb::Weight::BOLD));
+    if let Some(name) = found {
+        db.set_serif_family(name);
+    }
+}
+
 fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
 }

@@ -207,6 +207,9 @@ pub struct Settings {
     /// Start without a window, only in the tray.
     #[serde(default)]
     pub start_hidden: bool,
+    /// The side column (names, feeds) is folded to a narrow strip of icons.
+    #[serde(default)]
+    pub side_hidden: bool,
     /// The area open at start (Settings → Tray & start; "My circle" by default).
     #[serde(default)]
     pub start_area: StartArea,
@@ -238,11 +241,16 @@ fn default_thread_width() -> f32 {
 /// Text sizes of the reading view, as in the phone app.
 pub const READER_SIZES: [f32; 6] = [0.85, 1.0, 1.15, 1.3, 1.5, 1.75];
 
-/// Reading view: background ("app", "light", "sepia", "night"), size, serif, wide lines.
+/// How texts are read: background of the whole app ("app" = the theme,
+/// "light", "sepia", "night", "red" = the red night light), size, serif, wide lines.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ReaderSettings {
     pub mode: String,
+    /// The background the red night light goes back to.
+    pub before: String,
+    /// Brightness of the red night light (see red::LEVELS).
+    pub red_level: f32,
     pub size: f32,
     pub serif: bool,
     pub wide: bool,
@@ -250,7 +258,7 @@ pub struct ReaderSettings {
 
 impl Default for ReaderSettings {
     fn default() -> Self {
-        Self { mode: "app".into(), size: 1.0, serif: false, wide: false }
+        Self { mode: "app".into(), before: "app".into(), red_level: 0.7, size: 1.0, serif: false, wide: false }
     }
 }
 

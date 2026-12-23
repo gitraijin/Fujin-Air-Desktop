@@ -146,6 +146,24 @@ pub fn new(
     Compositor { context, settings }
 }
 
+/// Fujin Air: the red night light. Brightness in percent, 0 = off. The
+/// finished picture keeps only its brightness, as shades of red.
+pub static RED_LIGHT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn redden(buffer: &mut [u32]) {
+    let level = RED_LIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    if level == 0 {
+        return;
+    }
+    for p in buffer {
+        let (r, g, b) = ((*p >> 16) & 255, (*p >> 8) & 255, *p & 255);
+        // Red stays as it is; green and blue add their share of brightness.
+        let v = r.max((r * 54 + g * 183 + b * 19) >> 8);
+        *p = (v * level / 100) << 16;
+    }
+}
+
 pub fn present(
     renderer: &mut Renderer,
     surface: &mut Surface,
@@ -215,6 +233,7 @@ pub fn present(
             &damage,
             background_color,
         );
+        redden(&mut buffer);
     }
 
     on_pre_present();

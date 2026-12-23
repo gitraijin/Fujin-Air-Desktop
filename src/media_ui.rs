@@ -5,12 +5,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use iced::widget::{button, column, container, image, mouse_area, row, slider, space, text, toggler, Column, Row};
+use iced::widget::{button, column, container, image, mouse_area, row, slider, space, text, Column, Row};
 use iced::{Alignment, Element, Length, Task, Theme};
 use nostr_sdk::prelude::*;
 
 use crate::discover::{self, Episode, Live};
-use crate::icons::{icon, Icon};
+use crate::icons::{self, icon, Icon, Line};
+use crate::mascot;
 use crate::media::Fit;
 use crate::player::{self, Track};
 use crate::ui::page_header;
@@ -40,6 +41,10 @@ pub enum ReaderEdit {
     Size(i32),
     Serif(bool),
     Wide(bool),
+    /// The red night light on or off (off = the background from before).
+    Red(bool),
+    /// Its brightness.
+    Level(f32),
 }
 
 #[derive(Debug, Clone)]
@@ -411,10 +416,10 @@ impl App {
                     return task;
                 }
                 let target = if self.section == Section::Reader { self.media.reader_back.take() } else { self.media.back.take() };
-                self.section = match target.unwrap_or(Section::Home) {
+                self.section = match target.unwrap_or(Section::Feed) {
                     Section::Reader if self.media.reading.is_some() && self.section != Section::Reader => Section::Reader,
                     Section::Profile if self.media.profile.is_some() && self.section != Section::Profile => Section::Profile,
-                    Section::Reader | Section::Profile => Section::Home,
+                    Section::Reader | Section::Profile => Section::Feed,
                     s => s,
                 };
             }
@@ -506,6 +511,8 @@ impl App {
                     }
                 }
             }
+            // Right after a page change: still the old page's position.
+            MediaMsg::ReaderScrolled(_) if self.scroll_hold.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400)) => {}
             MediaMsg::ReaderScrolled(y) => self.media.reader_y = y,
             MediaMsg::JumpMark(at) => return iced::widget::operation::snap_to("reader_scroll", iced::widget::scrollable::RelativeOffset { x: 0.0, y: at }),
             MediaMsg::SetMark => {
@@ -582,7 +589,21 @@ impl App {
             MediaMsg::Reader(edit) => {
                 let r = &mut self.settings.reader;
                 match edit {
-                    ReaderEdit::Mode(m) => r.mode = m.to_string(),
+                    ReaderEdit::Mode(m) => {
+                        if m == "red" && r.mode != "red" {
+                            r.before = r.mode.clone();
+                        }
+                        r.mode = m.to_string();
+                    }
+                    ReaderEdit::Red(on) if on != (r.mode == "red") => {
+                        if on {
+                            r.before = std::mem::replace(&mut r.mode, "red".into());
+                        } else {
+                            r.mode = if r.before == "red" { "app".into() } else { r.before.clone() };
+                        }
+                    }
+                    ReaderEdit::Red(_) => {}
+                    ReaderEdit::Level(l) => r.red_level = l,
                     ReaderEdit::Size(d) => {
                         let i = store::READER_SIZES.iter().position(|s| (s - r.size).abs() < 0.01).unwrap_or(1) as i32;
                         r.size = store::READER_SIZES[(i + d).clamp(0, store::READER_SIZES.len() as i32 - 1) as usize];
@@ -590,6 +611,7 @@ impl App {
                     ReaderEdit::Serif(on) => r.serif = on,
                     ReaderEdit::Wide(on) => r.wide = on,
                 }
+                self.apply_reading();
                 store::save_settings(&self.settings);
             }
             MediaMsg::SetPresence(p) => {
@@ -827,7 +849,7 @@ impl App {
 
     /// How wide the thread panel may get: the feed keeps ~380 px.
     pub fn thread_max(&self) -> f32 {
-        let side = if self.layout_width() < 1150.0 { 0.0 } else { 260.0 };
+        let side = if self.layout_width() < 1150.0 { 0.0 } else { self.side_width() };
         (self.layout_width() - 72.0 - side - 380.0).max(THREAD_MIN)
     }
 
@@ -863,19 +885,19 @@ impl App {
         {
             return self.view_stream(live);
         }
-        let head = page_header("🔴", tr("Live", "Live"), text(tr("NIP-53 streams on zap.stream and others", "NIP-53-Streams von zap.stream und anderen")).size(12).color(style::muted()).into());
+        let head = page_header(Line::Live, tr("Live", "Live"), text(tr("NIP-53 streams on zap.stream and others", "NIP-53-Streams von zap.stream und anderen")).size(12).color(style::muted()).into());
         let mut lives: Vec<&Live> = self.media.lives.values().filter(|l| l.is_live()).collect();
         lives.sort_by_key(|l| std::cmp::Reverse(l.viewers.unwrap_or(0)));
         let mut planned: Vec<&Live> = self.media.lives.values().filter(|l| l.is_planned()).collect();
         planned.sort_by_key(|l| l.starts.unwrap_or(0));
         // As many cards side by side as fit (at least 260 px each), stretched
-        // so the row ends at the right edge. Rail 72 + sidebar 260 + padding.
-        let room = (self.layout_width() - 72.0 - 260.0 - 48.0 - 12.0).max(260.0);
+        // so the row ends at the right edge. Rail 72 + side column + padding.
+        let room = (self.layout_width() - 72.0 - self.side_width() - 48.0 - 12.0).max(260.0);
         let cols = ((room + 14.0) / (260.0 + 14.0)).floor().max(1.0);
         let card_w = ((room - 14.0 * (cols - 1.0)) / cols).floor().min(420.0);
         let mut col = Column::new().spacing(14).padding([20, 24]);
         if lives.is_empty() {
-            col = col.push(text(if self.media.live_sub.is_some() { tr("Nobody is live right now (or the relays are still answering).", "Gerade ist niemand live (oder die Relays antworten noch).") } else { "…" }).color(style::muted()));
+            col = col.push(mascot::loading(if self.media.live_sub.is_some() { tr("Nobody is live right now (or the relays are still answering).", "Gerade ist niemand live (oder die Relays antworten noch).") } else { "" }));
         } else {
             col = col.push(Row::with_children(lives.into_iter().take(60).map(|l| self.live_card(l, card_w))).spacing(14).wrap().vertical_spacing(14));
         }
@@ -884,7 +906,7 @@ impl App {
             col = col.push(Row::with_children(planned.into_iter().take(20).map(|l| self.live_card(l, card_w))).spacing(14).wrap().vertical_spacing(14));
         }
         // Cards fill the whole width, centred (as the group cards on Home).
-        let body = kinetic::kinetic(vscroll(container(col).center_x(Length::Fill)).height(Length::Fill));
+        let body = kinetic::kinetic(crate::page_scroll(Section::Live, container(col).center_x(Length::Fill)));
         container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
@@ -892,14 +914,14 @@ impl App {
         let (pw, ph) = (w - 16.0, (w - 16.0) * 9.0 / 16.0);
         let picture: Element<'a, Message> = match l.image.as_deref().and_then(|u| self.picture(Fit::Thumb, u)) {
             Some(h) => image(h.clone()).width(pw).height(ph).content_fit(iced::ContentFit::Cover).border_radius(12.0).into(),
-            None => container(text("🔴").size(40)).center_x(pw).center_y(ph).style(style::banner_box(l.addr.as_bytes())).into(),
+            None => container(icons::line(Line::Live, 46.0)).center_x(pw).center_y(ph).style(style::banner_box(l.addr.as_bytes())).into(),
         };
         let mut badges = row![container(text(if l.is_live() { tr("● LIVE", "● LIVE") } else { tr("PLANNED", "GEPLANT") }).size(11).font(style::MANROPE_BOLD).color(iced::Color::WHITE))
             .padding([2, 8])
             .style(move |_: &Theme| style::chip_solid(if l.is_live() { iced::color!(0xE5243B) } else { iced::color!(0x6B7280) }))]
         .spacing(6);
         if let Some(v) = l.viewers.filter(|_| l.is_live()) {
-            badges = badges.push(container(text(format!("👁 {v}")).size(11).color(iced::Color::WHITE)).padding([2, 8]).style(|_: &Theme| style::chip_solid(iced::Color { a: 0.6, ..iced::Color::BLACK })));
+            badges = badges.push(container(icons::labelled_in(format!("👁 {v}"), 11.0, iced::Color::WHITE)).padding([2, 8]).style(|_: &Theme| style::chip_solid(iced::Color { a: 0.6, ..iced::Color::BLACK })));
         }
         let top = iced::widget::stack![picture, container(badges).padding(8)];
         let info = row![
@@ -915,8 +937,8 @@ impl App {
     }
 
     fn view_stream<'a>(&'a self, l: &'a Live) -> Element<'a, Message> {
-        let back: Element<'a, Message> = button(text(tr("← All streams", "← Alle Streams")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::Media(MediaMsg::ShowLive)).into();
-        let head = page_header("🔴", &l.title, back);
+        let back: Element<'a, Message> = button(icons::labelled(tr("← All streams", "← Alle Streams"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Media(MediaMsg::ShowLive)).into();
+        let head = page_header(Line::Live, &l.title, back);
         let playing_this = self.on_stream_page();
         let video: Element<'a, Message> = match (&self.media.frame, playing_this) {
             (Some(h), true) => mouse_area(image(h.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Contain))
@@ -1001,13 +1023,13 @@ impl App {
         );
         let picker_open = matches!(self.picker, Some(crate::Picker::Live));
         let picker: Element<'a, Message> = if picker_open { container(self.view_picker(&crate::Picker::Live)).padding([0, 8]).into() } else { container(Column::new()).into() };
-        let emoji = button(text("😊").size(16))
+        let emoji = button(icons::line(Line::Reactions, 18.0))
             .padding([6, 8])
             .style(style::row(picker_open))
             .on_press_maybe(self.can_sign().then(|| if picker_open { Message::ClosePicker } else { Message::OpenPicker(crate::Picker::Live) }));
         let chat_panel = container(column![
             container(text(tr("LIVE CHAT", "LIVE-CHAT")).size(12).font(style::MANROPE_BOLD).color(style::muted())).padding([12, 12]),
-            kinetic::kinetic(vscroll(chat).anchor_bottom().height(Length::Fill)),
+            kinetic::chat(vscroll(chat).anchor_bottom().height(Length::Fill)),
             picker,
             container(row![emoji, self.attach_button(), input, crate::draft::enter_switch(Message::ToggleEnter)].spacing(2).align_y(Alignment::Center)).padding(10),
         ])
@@ -1022,9 +1044,9 @@ impl App {
     }
 
     pub fn view_music(&self) -> Element<'_, Message> {
-        let head = page_header("🎵", tr("Music & podcasts", "Musik & Podcasts"), text(tr("keeps playing in the background", "spielt im Hintergrund weiter")).size(12).color(style::muted()).into());
+        let head = page_header(Line::Music, tr("Music & podcasts", "Musik & Podcasts"), text(tr("keeps playing in the background", "spielt im Hintergrund weiter")).size(12).color(style::muted()).into());
         let tab = |label: &'static str, t: AudioTab| -> Element<'_, Message> {
-            button(container(text(label).size(14).font(style::MANROPE_BOLD)).center_x(Length::Fill))
+            button(container(icons::labelled_bold(label, 14.0)).center_x(Length::Fill))
                 .width(Length::Fill)
                 .padding([8, 8])
                 .style(style::tab(self.media.audio_tab == t))
@@ -1035,7 +1057,7 @@ impl App {
         let mut col = Column::new().spacing(4).padding([16, 24]).push(tabs).push(space().height(8));
         let list = self.media.episodes.get(&self.media.audio_tab).map(Vec::as_slice).unwrap_or(&[]);
         if list.is_empty() {
-            col = col.push(text(tr("Loading …", "Lädt …")).color(style::muted()));
+            col = col.push(mascot::loading(tr("Loading …", "Lädt …")));
         }
         // A daily show would fill the list: the newest four per author.
         let mut per: HashMap<PublicKey, usize> = HashMap::new();
@@ -1047,12 +1069,12 @@ impl App {
         {
             col = col.push(self.episode_row(ep));
         }
-        let mut page = column![head, kinetic::kinetic(vscroll(col).height(Length::Fill))];
+        let mut page = column![head, kinetic::kinetic(crate::page_scroll(Section::Music, col))];
         // Now playing: big controls with the time bar and the speed.
         if let Some(t) = self.media.now.as_ref().filter(|t| t.live.is_none()) {
             let art: Element<'_, Message> = match t.artwork.as_deref().and_then(|u| self.picture(Fit::Square, u)) {
                 Some(h) => rounded(h, 56.0, 8.0),
-                None => container(text("🎵").size(24)).center(56).style(style::soft_box).into(),
+                None => container(icons::line(Line::Music, 28.0)).center(56).style(style::soft_box).into(),
             };
             page = page.push(
                 container(
@@ -1079,7 +1101,7 @@ impl App {
         let current = self.media.now.as_ref().is_some_and(|t| t.url == ep.audio);
         let art: Element<'a, Message> = match ep.image.as_deref().and_then(|u| self.picture(Fit::Square, u)) {
             Some(h) => rounded(h, 52.0, 8.0),
-            None => container(text("🎵").size(22)).center(52).style(style::soft_box).into(),
+            None => container(icons::line(Line::Music, 25.0)).center(52).style(style::soft_box).into(),
         };
         let who = ep.artist.clone().unwrap_or_else(|| self.name(&ep.author));
         let mut meta = who.clone();
@@ -1357,9 +1379,9 @@ impl App {
         let Some(pk) = self.media.profile else { return space().into() };
         let meta = self.profiles.get(&pk);
         let me = self.me() == Some(pk);
-        let back: Element<'_, Message> = button(text(tr("← Back", "← Zurück")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::Media(MediaMsg::Back)).into();
+        let back: Element<'_, Message> = button(icons::labelled(tr("← Back", "← Zurück"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Media(MediaMsg::Back)).into();
         let name = self.name(&pk);
-        let head = page_header("👤", tr("Profile", "Profil"), back);
+        let head = page_header(Line::Account, tr("Profile", "Profil"), back);
         let mut col = Column::new().spacing(12).padding([0, 0]);
         let banner: Element<'_, Message> = match meta.and_then(|m| m.banner.as_deref()).and_then(|u| self.picture(Fit::Banner, u)) {
             Some(h) => image(h.clone()).width(Length::Fill).height(180).content_fit(iced::ContentFit::Cover).into(),
@@ -1382,7 +1404,7 @@ impl App {
             let following = self.follows(&pk);
             buttons = buttons
                 .push(button(text(if following { tr("Following ✓", "Folge ich ✓") } else { tr("Follow", "Folgen") }).size(13).font(style::MANROPE_BOLD)).padding([8, 16]).style(if following { style::ghost_box } else { style::pill }).on_press_maybe(self.contacts.is_some().then_some(Message::ToggleFollow(pk))))
-                .push(button(text(tr("✉ Message", "✉ Nachricht")).size(13)).padding([8, 14]).style(style::ghost_box).on_press(Message::OpenDm(pk)))
+                .push(button(icons::labelled(tr("✉ Message", "✉ Nachricht"), 13.0)).padding([8, 14]).style(style::ghost_box).on_press(Message::OpenDm(pk)))
                 .push(self.dm_call_button(pk));
         }
         buttons = buttons.push(button(text("⋯").size(14)).padding([8, 12]).style(style::ghost_box).on_press(Message::Context(Menu::User(pk))));
@@ -1392,21 +1414,21 @@ impl App {
         }
         let mut info = row![].spacing(14);
         if let Some(site) = meta.and_then(|m| m.website.clone()).filter(|w| !w.is_empty()) {
-            info = info.push(button(text(format!("🔗 {site}")).size(13).color(style::lilac())).padding(0).style(style::ghost).on_press(Message::OpenLink(site)));
+            info = info.push(button(icons::labelled_in(format!("🔗 {site}"), 13.0, style::lilac())).padding(0).style(style::ghost).on_press(Message::OpenLink(site)));
         }
         if let Some(ln) = meta.and_then(|m| m.lud16.clone()).filter(|w| !w.is_empty()) {
-            info = info.push(text(format!("⚡ {ln}")).size(13).color(style::muted()));
+            info = info.push(icons::labelled_in(format!("⚡ {ln}"), 13.0, style::muted()));
         }
         // A zap needs a lightning address (or LNURL) and an account that can sign.
         let has_zap = meta.is_some_and(|m| m.lud16.as_deref().is_some_and(|w| !w.trim().is_empty()) || m.lud06.as_deref().is_some_and(|w| !w.trim().is_empty()));
         if has_zap && self.can_sign() {
-            info = info.push(button(text(format!("⚡ {}", tr("Zap", "Zap"))).size(13)).padding([6, 12]).style(style::ghost_box).on_press(Message::Zap(pk)));
+            info = info.push(button(icons::labelled(format!("⚡ {}", tr("Zap", "Zap")), 13.0)).padding([6, 12]).style(style::ghost_box).on_press(Message::Zap(pk)));
         }
         col = col.push(container(info).padding([0, 24]));
         col = col.push(container(iced::widget::rule::horizontal(1)).padding([4, 24]));
         let mut notes = Column::new().spacing(10).padding([0, 24]).max_width(760);
         if self.media.profile_notes.is_empty() {
-            notes = notes.push(text(tr("Loading notes …", "Notizen werden geladen …")).color(style::muted()));
+            notes = notes.push(mascot::loading(tr("Loading notes …", "Notizen werden geladen …")));
         }
         for id in self.media.profile_notes.iter().take(120) {
             let Some(e) = self.notes.get(id) else { continue };
@@ -1415,53 +1437,30 @@ impl App {
         col = col.push(container(notes).center_x(Length::Fill));
         let _ = name;
         let scroll = vscroll(col.push(space().height(24))).id("profile_scroll").on_scroll(move |v| Message::Scrolled(crate::ScrollSpot::Profile(pk), v.absolute_offset().y)).height(Length::Fill);
-        container(column![head, kinetic::kinetic(scroll)]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
+        container(column![head, self.with_reading_button(kinetic::lifted(scroll))]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
     /// The reading view (saved notes and articles) with the phone app's options.
     pub fn view_reading(&self) -> Element<'_, Message> {
         let r = &self.settings.reader;
-        let back: Element<'_, Message> = button(text(tr("← Back", "← Zurück")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::Media(MediaMsg::Back)).into();
-        let head = page_header("📖", tr("Reading", "Lesen"), back);
-        let mode = |id: &'static str, label: &'static str| -> Element<'_, Message> {
-            button(text(label).size(12)).padding([5, 10]).style(style::tab(r.mode == id)).on_press(Message::Media(MediaMsg::Reader(ReaderEdit::Mode(id)))).into()
-        };
-        let options = container(
-            row![
-                mode("app", tr("App", "App")),
-                mode("light", tr("Light", "Hell")),
-                mode("sepia", tr("Sepia", "Sepia")),
-                mode("night", tr("Night", "Nacht")),
-                space().width(12),
-                button(text("A−").size(13)).padding([5, 10]).style(style::ghost_box).on_press(Message::Media(MediaMsg::Reader(ReaderEdit::Size(-1)))),
-                text(format!("{:.0} %", r.size * 100.0)).size(12).color(style::muted()),
-                button(text("A+").size(13)).padding([5, 10]).style(style::ghost_box).on_press(Message::Media(MediaMsg::Reader(ReaderEdit::Size(1)))),
-                space().width(12),
-                text(tr("Serif", "Serifen")).size(12),
-                toggler(r.serif).on_toggle(|on| Message::Media(MediaMsg::Reader(ReaderEdit::Serif(on)))),
-                text(tr("Wide lines", "Weiter Abstand")).size(12),
-                toggler(r.wide).on_toggle(|on| Message::Media(MediaMsg::Reader(ReaderEdit::Wide(on)))),
-                space().width(12),
-                button(text(tr("🔖 Bookmark here", "🔖 Lesezeichen hier")).size(12)).padding([5, 10]).style(style::ghost_box).on_press(Message::Media(MediaMsg::SetMark)),
-                button(text(if self.media.reader_select { tr("📖 Read", "📖 Lesen") } else { tr("✂ Select text", "✂ Text markieren") }).size(12))
-                    .padding([5, 10])
-                    .style(style::tab(self.media.reader_select))
-                    .on_press(Message::Media(MediaMsg::ReaderSelect(!self.media.reader_select))),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(6),
-        )
-        .padding([8, 12])
-        .style(style::segment);
+        let back = button(icons::labelled(tr("← Back", "← Zurück"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Media(MediaMsg::Back));
+        let tools = row![
+            button(icons::labelled(tr("🔖 Bookmark here", "🔖 Lesezeichen hier"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::Media(MediaMsg::SetMark)),
+            button(icons::labelled(if self.media.reader_select { tr("📖 Read", "📖 Lesen") } else { tr("✂ Select text", "✂ Text markieren") }, 13.0))
+                .padding([6, 12])
+                .style(style::row(self.media.reader_select))
+                .on_press(Message::Media(MediaMsg::ReaderSelect(!self.media.reader_select))),
+            back,
+        ]
+        .spacing(4);
+        let head = page_header(Line::Read, tr("Reading", "Lesen"), tools.into());
         let Some(note) = self.media.reading.and_then(|id| self.notes.get(&id).or_else(|| self.chats.values().flatten().find(|e| e.id == id))) else {
-            return container(column![head, container(text(tr("Loading …", "Lädt …")).color(style::muted())).padding(24)]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into();
+            return container(column![head, container(mascot::loading(tr("Loading …", "Lädt …"))).padding(24)]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into();
         };
-        let (bg, fg, theme) = reader_colors(&r.mode);
+        let (fg, theme) = (style::text_c(), style::theme());
         let has_mark = self.media.marks.as_ref().is_some_and(|m| m.contains_key(&mark_key(note)));
-        let size = 17.0 * r.size;
-        let font = if r.serif { iced::Font { family: iced::font::Family::Serif, ..iced::Font::DEFAULT } } else { style::MANROPE };
+        let size = style::read_px(17.0);
+        let font = style::read_font();
         let line = iced::widget::text::LineHeight::Relative(if r.wide { 1.75 } else { 1.4 });
         let mut body = Column::new().spacing(if r.wide { 18 } else { 12 }).max_width(760);
         // Picture and name open the profile (right click: the person menu).
@@ -1486,7 +1485,7 @@ impl App {
                     .height(Length::Shrink)
                     // In the reading colours: only the selection shows that it is an editor.
                     .style(move |_: &Theme, _| iced::widget::text_editor::Style {
-                        background: iced::Background::Color(bg.unwrap_or(iced::Color::TRANSPARENT)),
+                        background: iced::Background::Color(iced::Color::TRANSPARENT),
                         border: iced::Border::default(),
                         placeholder: fg,
                         value: fg,
@@ -1521,7 +1520,6 @@ impl App {
             }
         }
         let paper = container(container(body).center_x(Length::Fill).padding([28, 32])).width(Length::Fill).style(move |_: &Theme| container::Style {
-            background: bg.map(iced::Background::Color),
             text_color: Some(fg),
             border: iced::Border { radius: 14.0.into(), ..Default::default() },
             ..Default::default()
@@ -1530,7 +1528,7 @@ impl App {
         if has_mark {
             page = page.push(
                 row![
-                    text(tr("🔖 This one has a reading bookmark.", "🔖 Hier liegt ein Lesezeichen.")).size(12).color(style::muted()),
+                    icons::labelled_in(tr("🔖 This one has a reading bookmark.", "🔖 Hier liegt ein Lesezeichen."), 12.0, style::muted()),
                     button(text(tr("Remove", "Entfernen")).size(12)).padding([3, 8]).style(style::ghost).on_press(Message::Media(MediaMsg::RemoveMark)),
                 ]
                 .spacing(8)
@@ -1565,8 +1563,7 @@ impl App {
         }
         page = page.push(container(replies).center_x(Length::Fill));
         let scroll = vscroll(page).id("reader_scroll").on_scroll(|v| Message::Media(MediaMsg::ReaderScrolled(v.relative_offset().y))).height(Length::Fill);
-        // The options stay on top while the text scrolls.
-        container(column![head, container(options).padding(iced::Padding { top: 12.0, left: 24.0, right: 24.0, bottom: 0.0 }), kinetic::kinetic(scroll)])
+        container(column![head, self.with_reading_button(kinetic::lifted(scroll))])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::main_bg)
@@ -1612,28 +1609,6 @@ fn linked_article(content: &str) -> Option<Nip19Coordinate> {
         let code: String = w[start..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
         Nip19Coordinate::from_bech32(&code).ok().filter(|c| c.kind == Kind::LongFormTextNote)
     })
-}
-
-/// Background, text colour and a theme for Markdown, per reading mode.
-fn reader_colors(mode: &str) -> (Option<iced::Color>, iced::Color, Theme) {
-    let custom = |bg: iced::Color, fg: iced::Color, link: iced::Color| {
-        Theme::custom("reader", iced::theme::Palette { background: bg, text: fg, primary: link, success: link, warning: link, danger: link })
-    };
-    match mode {
-        "light" => {
-            let (bg, fg) = (iced::color!(0xFFFFFF), iced::color!(0x1F2328));
-            (Some(bg), fg, custom(bg, fg, iced::color!(0x6D28D9)))
-        }
-        "sepia" => {
-            let (bg, fg) = (iced::color!(0xF4ECD8), iced::color!(0x5B4636));
-            (Some(bg), fg, custom(bg, fg, iced::color!(0x8B4513)))
-        }
-        "night" => {
-            let (bg, fg) = (iced::color!(0x000000), iced::color!(0xC9C9C9));
-            (Some(bg), fg, custom(bg, fg, iced::color!(0xB794F4)))
-        }
-        _ => (None, style::text_c(), style::theme()),
-    }
 }
 
 pub fn presence_dot(p: Option<&str>) -> &'static str {

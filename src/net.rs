@@ -1929,6 +1929,36 @@ pub async fn search_people(query: String) -> Result<Vec<PersonHit>, String> {
         .collect())
 }
 
+/// Public notes and articles: words go to the search relays (NIP-50), a
+/// hashtag is an ordinary filter that every relay answers.
+pub async fn search_notes(query: String, tag: Option<String>, mine: Vec<String>) -> Vec<Event> {
+    let kinds = [Kind::TextNote, Kind::LongFormTextNote];
+    let mut relays: Vec<String> = PEOPLE_SEARCH_RELAYS.iter().map(|s| s.to_string()).collect();
+    let filter = match tag {
+        Some(t) => {
+            relays.extend(mine);
+            Filter::new().kinds(kinds).hashtag(t).limit(80)
+        }
+        None => {
+            // Tests run with one relay of their own.
+            if std::env::var("FUJIN_BOOTSTRAP").is_ok() {
+                relays = mine;
+            }
+            Filter::new().kinds(kinds).search(&query).limit(50)
+        }
+    };
+    let general = &net().general;
+    ensure(general, &relays).await;
+    let target: std::collections::HashMap<&str, Vec<Filter>> = relays.iter().map(|r| (r.as_str(), vec![filter.clone()])).collect();
+    match general.fetch_events(target).timeout(Duration::from_secs(7)).await {
+        Ok(events) => events.into_iter().collect(),
+        Err(e) => {
+            crate::console::warn("net", format!("note search failed: {e}"));
+            Vec::new()
+        }
+    }
+}
+
 /// `name@domain` (or just `domain` for `_@domain`) → public key, via
 /// https://domain/.well-known/nostr.json.
 pub async fn nip05_lookup(address: &str) -> Option<PublicKey> {

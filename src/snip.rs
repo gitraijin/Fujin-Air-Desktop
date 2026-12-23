@@ -5,6 +5,7 @@
 use iced::widget::{button, column, container, image, mouse_area, row, space, text, text_input};
 use iced::{Alignment, Element, Length, Point, Rectangle, Task, Theme};
 
+use crate::icons::{self, Line};
 use crate::snip_edit::{self, Editor, Tool};
 use crate::{net, style, tr, App, Message, Overlay};
 
@@ -258,12 +259,12 @@ impl App {
             .on_move(|p| Message::Snip(SnipMsg::Move(p)))
             .on_release(Message::Snip(SnipMsg::Release))
             .interaction(iced::mouse::Interaction::Crosshair);
-        let mut bar = row![text(tr("✂ Draw a rectangle with the mouse", "✂ Bereich mit der Maus aufziehen")).size(13)].spacing(8).align_y(Alignment::Center);
+        let mut bar = row![icons::labelled(tr("✂ Draw a rectangle with the mouse", "✂ Bereich mit der Maus aufziehen"), 13.0)].spacing(8).align_y(Alignment::Center);
         let ready = rect.is_some() && !s.dragging;
         bar = bar
-            .push(button(text(tr("✏ Draw & write", "✏ Zeichnen & Text")).size(13)).padding([6, 12]).style(style::ghost_box).on_press_maybe(ready.then_some(Message::Snip(SnipMsg::Edit))))
+            .push(button(icons::labelled(tr("✏ Draw & write", "✏ Zeichnen & Text"), 13.0)).padding([6, 12]).style(style::ghost_box).on_press_maybe(ready.then_some(Message::Snip(SnipMsg::Edit))))
             .push(button(text(tr("Into the chat", "In den Chat")).size(13).font(style::MANROPE_BOLD)).padding([6, 14]).style(style::pill).on_press_maybe(ready.then_some(Message::Snip(SnipMsg::Insert))))
-            .push(button(text(tr("💾 Save", "💾 Speichern")).size(13)).padding([6, 12]).style(style::ghost_box).on_press_maybe(ready.then_some(Message::Snip(SnipMsg::Save))))
+            .push(button(icons::labelled(tr("💾 Save", "💾 Speichern"), 13.0)).padding([6, 12]).style(style::ghost_box).on_press_maybe(ready.then_some(Message::Snip(SnipMsg::Save))))
             .push(button(text(tr("Cancel (Esc)", "Abbrechen (Esc)")).size(13)).padding([6, 12]).style(style::ghost).on_press(Message::Snip(SnipMsg::Cancel)));
         let bar = container(container(bar).padding([8, 14]).style(style::dialog)).center_x(Length::Fill).padding(iced::Padding { top: 14.0, ..iced::Padding::ZERO });
         iced::widget::stack![area, column![bar]].into()
@@ -307,11 +308,11 @@ impl App {
         bar = bar
             .push(space().width(10))
             .push(crate::ui::tip_below(button(text("↶").size(16)).padding([6, 10]).style(style::ghost).on_press_maybe((!e.shapes.is_empty() || e.text_at.is_some()).then_some(m(SnipMsg::Undo))).into(), tr("Undo", "Rückgängig").to_string()))
-            .push(crate::ui::tip_below(button(text("🗑").size(15)).padding([6, 10]).style(style::ghost).on_press_maybe((!e.shapes.is_empty()).then_some(m(SnipMsg::ClearAll))).into(), tr("Remove all drawing", "Alles Gezeichnete weg").to_string()))
+            .push(crate::ui::tip_below(button(icons::line(Line::Trash, 17.0)).padding([6, 10]).style(style::ghost).on_press_maybe((!e.shapes.is_empty()).then_some(m(SnipMsg::ClearAll))).into(), tr("Remove all drawing", "Alles Gezeichnete weg").to_string()))
             .push(space().width(14))
             .push(button(text(tr("Into the chat", "In den Chat")).size(13).font(style::MANROPE_BOLD)).padding([6, 14]).style(style::pill).on_press(m(SnipMsg::Insert)))
-            .push(button(text(tr("💾 Save", "💾 Speichern")).size(13)).padding([6, 12]).style(style::ghost_box).on_press(m(SnipMsg::Save)))
-            .push(button(text(tr("← Other part", "← Anderer Ausschnitt")).size(13)).padding([6, 12]).style(style::ghost).on_press(m(SnipMsg::EditBack)))
+            .push(button(icons::labelled(tr("💾 Save", "💾 Speichern"), 13.0)).padding([6, 12]).style(style::ghost_box).on_press(m(SnipMsg::Save)))
+            .push(button(icons::labelled(tr("← Other part", "← Anderer Ausschnitt"), 13.0)).padding([6, 12]).style(style::ghost).on_press(m(SnipMsg::EditBack)))
             .push(button(text(tr("Cancel", "Abbrechen")).size(13)).padding([6, 12]).style(style::ghost).on_press(m(SnipMsg::Cancel)));
         let bar = container(container(bar).padding([8, 12]).style(style::dialog)).center_x(Length::Fill).padding(iced::Padding { top: 14.0, ..iced::Padding::ZERO });
 

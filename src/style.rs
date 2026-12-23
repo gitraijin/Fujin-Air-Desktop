@@ -4,7 +4,7 @@
 //! The chosen theme lives in a global so every style function can read it
 //! without threading it through all views.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use iced::widget::{button, container, scrollable, text_input};
 use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector, color, font, gradient};
@@ -462,15 +462,162 @@ pub static LOOKS: [Look; 18] = [
     },
 ];
 
+/// Reading backgrounds for the whole app, over the chosen theme (as in the
+/// phone app). "red" is the red night light: shades of red on black only.
+static READING_LOOKS: [Look; 4] = [
+    Look {
+        id: "light",
+        name_en: "Light",
+        name_de: "Hell",
+        light: true,
+        bg: color!(0xFFFFFF),
+        rail: color!(0xE9EBEF),
+        panel: color!(0xF4F5F7),
+        card: color!(0xFFFFFF),
+        hover: color!(0xE3E6EB),
+        accent: color!(0x6D28D9),
+        accent2: color!(0x5B21B6),
+        on_accent: color!(0xFFFFFF),
+        text: color!(0x1F2328),
+        muted: color!(0x656D76),
+        danger: color!(0xC62E3C),
+        pink: color!(0xC2307A),
+        soft: color!(0x3A4048),
+        rail_grad: None,
+        main_grad: None,
+        round: 1.0,
+        glow: false,
+    },
+    Look {
+        id: "sepia",
+        name_en: "Sepia",
+        name_de: "Sepia",
+        light: true,
+        bg: color!(0xF4ECD8),
+        rail: color!(0xE2D6B9),
+        panel: color!(0xECE2C9),
+        card: color!(0xFAF4E4),
+        hover: color!(0xDFD2B4),
+        accent: color!(0x8B4513),
+        accent2: color!(0x74390F),
+        on_accent: color!(0xFFFFFF),
+        text: color!(0x4A382B),
+        muted: color!(0x7D6A55),
+        danger: color!(0xB3261E),
+        pink: color!(0xA8326B),
+        soft: color!(0x5B4636),
+        rail_grad: None,
+        main_grad: None,
+        round: 1.0,
+        glow: false,
+    },
+    Look {
+        id: "night",
+        name_en: "Night",
+        name_de: "Nacht",
+        light: false,
+        bg: color!(0x000000),
+        rail: color!(0x000000),
+        panel: color!(0x080808),
+        card: color!(0x101010),
+        hover: color!(0x1E1E1E),
+        accent: color!(0x9B6DE0),
+        accent2: color!(0xB794F4),
+        on_accent: color!(0x000000),
+        text: color!(0xC9C9C9),
+        muted: color!(0x858585),
+        danger: color!(0xE0566F),
+        pink: color!(0xDB6BAC),
+        soft: color!(0xB0B0B0),
+        rail_grad: None,
+        main_grad: None,
+        round: 1.0,
+        glow: false,
+    },
+    Look {
+        id: "red",
+        name_en: "Red",
+        name_de: "Rot",
+        light: false,
+        bg: color!(0x000000),
+        rail: color!(0x000000),
+        panel: color!(0x0C0000),
+        card: color!(0x1A0000),
+        hover: color!(0x340000),
+        accent: color!(0xD00000),
+        accent2: color!(0xF00000),
+        on_accent: color!(0x000000),
+        text: color!(0xFF0000),
+        muted: color!(0xC80000),
+        danger: color!(0xFF0000),
+        pink: color!(0xFF0000),
+        soft: color!(0xE00000),
+        rail_grad: None,
+        main_grad: None,
+        round: 1.0,
+        glow: false,
+    },
+];
+
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
+/// 0 = the app's theme, else a reading background (index + 1).
+static READING: AtomicUsize = AtomicUsize::new(0);
 
 /// Choose the theme by id (unknown ids fall back to Fujin).
 pub fn set_look(id: &str) {
     CURRENT.store(LOOKS.iter().position(|l| l.id == id).unwrap_or(0), Ordering::Relaxed);
 }
 
-pub fn look() -> &'static Look {
+/// The theme chosen in the settings, whatever the reading background.
+pub fn chosen() -> &'static Look {
     &LOOKS[CURRENT.load(Ordering::Relaxed)]
+}
+
+/// Reading background by id; "app" (or anything unknown) = the app's theme.
+pub fn set_reading(mode: &str) {
+    READING.store(READING_LOOKS.iter().position(|l| l.id == mode).map_or(0, |i| i + 1), Ordering::Relaxed);
+}
+
+/// The colours of a reading background, for its preview.
+pub fn reading_look(mode: &str) -> &'static Look {
+    READING_LOOKS.iter().find(|l| l.id == mode).unwrap_or_else(|| chosen())
+}
+
+pub fn look() -> &'static Look {
+    match READING.load(Ordering::Relaxed) {
+        0 => chosen(),
+        i => &READING_LOOKS[i - 1],
+    }
+}
+
+/// Only red light: no other hue anywhere.
+pub fn is_red() -> bool {
+    look().id == "red"
+}
+
+/* How texts of notes, articles and messages are set (reading options). */
+
+static READ_SIZE: AtomicUsize = AtomicUsize::new(100);
+static READ_SERIF: AtomicBool = AtomicBool::new(false);
+static READ_WIDE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_text(size: f32, serif: bool, wide: bool) {
+    READ_SIZE.store((size * 100.0).round() as usize, Ordering::Relaxed);
+    READ_SERIF.store(serif, Ordering::Relaxed);
+    READ_WIDE.store(wide, Ordering::Relaxed);
+}
+
+/// A text size with the reader's scale.
+pub fn read_px(px: f32) -> f32 {
+    px * READ_SIZE.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+pub fn read_font() -> Font {
+    if READ_SERIF.load(Ordering::Relaxed) { Font { family: font::Family::Serif, ..Font::DEFAULT } } else { MANROPE }
+}
+
+pub fn read_line() -> iced::widget::text::LineHeight {
+    iced::widget::text::LineHeight::Relative(if READ_WIDE.load(Ordering::Relaxed) { 1.65 } else { 1.3 })
 }
 
 pub fn bg() -> Color { look().bg }
@@ -743,6 +890,10 @@ pub fn person_color(seed: &[u8]) -> Color {
         color!(0xFF8F5C),
         color!(0x7C83FF),
     ];
+    if is_red() {
+        // Told apart by brightness only.
+        return Color { r: 0.7 + 0.3 * (seed.first().copied().unwrap_or(0) % 4) as f32 / 3.0, g: 0.0, b: 0.0, a: 1.0 };
+    }
     let c = COLORS[seed.first().copied().unwrap_or(0) as usize % COLORS.len()];
     if look().light {
         // Darker on light backgrounds, so names stay readable.
@@ -815,6 +966,9 @@ pub fn preview_bg(l: &'static Look) -> impl Fn(&Theme) -> container::Style {
 
 /// Green: online, "public", the call is live.
 pub fn good() -> Color {
+    if is_red() {
+        return look().accent2;
+    }
     if look().light { color!(0x15803D) } else { color!(0x4ADE80) }
 }
 
@@ -967,6 +1121,18 @@ pub fn play_button(_: &Theme, status: button::Status) -> button::Style {
 }
 
 /// A round, flat icon button (lights up on hover).
+/// A round button floating over a list.
+pub fn float_button(_: &Theme, status: button::Status) -> button::Style {
+    let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hot { hover() } else { look().card })),
+        text_color: text_c(),
+        border: Border { radius: 999.0.into(), width: 1.0, color: if hot { look().accent } else { hover() } },
+        shadow: iced::Shadow { color: Color { a: 0.35, ..Color::BLACK }, offset: iced::Vector::new(0.0, 2.0), blur_radius: 8.0 },
+        ..button::Style::default()
+    }
+}
+
 pub fn icon_button(_: &Theme, status: button::Status) -> button::Style {
     let l = look();
     button::Style {

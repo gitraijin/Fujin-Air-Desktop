@@ -15,6 +15,10 @@
 //! undersells the flick. A new flick in the same direction while the list
 //! still glides adds to the speed, like on a phone.
 //!
+//! Far down a list, a round arrow at the bottom right leads back to the top
+//! (`kinetic`); in a chat, which starts at its end, back to the newest
+//! message (`chat`). The Home key does the same.
+//!
 //! Test hook: `FUJIN_FAKEPAD=1` treats whole wheel lines as touchpad input
 //! (Xvfb + xdotool can only send whole lines).
 
@@ -54,11 +58,48 @@ const MAX_STRETCH: f32 = 110.0;
 const SPRING: f32 = 220.0;
 
 pub fn kinetic<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    Element::new(Kinetic { content: content.into() })
+    Element::new(Kinetic { content: content.into(), jump: Jump::Top, lift: 0.0 })
 }
+
+/// A list with its own round button in the corner: the arrow sits above it.
+pub fn lifted<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Element::new(Kinetic { content: content.into(), jump: Jump::Top, lift: 54.0 })
+}
+
+/// A list that begins at its end (chats): the arrow leads down to the newest.
+pub fn chat<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Element::new(Kinetic { content: content.into(), jump: Jump::End, lift: 0.0 })
+}
+
+/// Where the round arrow leads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Jump {
+    Top,
+    End,
+}
+
+/// The arrow shows up this far from there.
+const JUMP_AFTER: f32 = 900.0;
+const JUMP_SIZE: f32 = 42.0;
 
 struct Kinetic<'a, Message> {
     content: Element<'a, Message>,
+    jump: Jump,
+    /// How much higher the arrow sits (px).
+    lift: f32,
+}
+
+/// How far (px, positive = up) the list is from where the arrow leads.
+fn jump_way(jump: Jump, bounds: Rectangle, content: Rectangle, translation: Vector) -> f32 {
+    match jump {
+        Jump::Top => translation.y,
+        Jump::End => -((content.height - bounds.height).max(0.0) - translation.y).max(0.0),
+    }
+}
+
+/// Of the way left, how much to go in one frame of `dt` seconds.
+fn jump_step(way: f32, dt: f32) -> f32 {
+    if way.abs() < 2.0 { way } else { way * (1.0 - (-11.0 * dt).exp()).max(0.02) + way.signum() }
 }
 
 #[derive(Default)]
@@ -80,6 +121,10 @@ struct State {
     stretch_speed: f32,
     /// Where the pointer was last seen over the list.
     cursor: Option<Point>,
+    /// The arrow is shown.
+    far: bool,
+    /// On the way there; when the last step was.
+    jumping: Option<Instant>,
 }
 
 impl State {
@@ -166,6 +211,48 @@ impl<Message> Kinetic<'_, Message> {
         let event = Event::Mouse(mouse::Event::WheelScrolled { delta: ScrollDelta::Pixels { x: 0.0, y: dy } });
         self.content.as_widget_mut().update(&mut tree.children[0], &event, layout, mouse::Cursor::Available(at), renderer, clipboard, shell, viewport);
     }
+
+    fn start_jump(&self, tree: &mut Tree, shell: &mut Shell<'_, Message>) {
+        let state = tree.state.downcast_mut::<State>();
+        state.velocity = 0.0;
+        state.samples.clear();
+        state.carry = 0.0;
+        state.jumping = Some(Instant::now());
+        shell.capture_event();
+        shell.request_redraw();
+    }
+
+    fn way(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &iced::Renderer) -> f32 {
+        let mut probe = Probe(None);
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut probe);
+        probe.0.map_or(0.0, |(b, c, t)| jump_way(self.jump, b, c, t))
+    }
+
+    /// The round arrow's place.
+    fn arrow(&self, bounds: Rectangle) -> Rectangle {
+        Rectangle { x: bounds.x + bounds.width - JUMP_SIZE - 20.0, y: bounds.y + bounds.height - JUMP_SIZE - 16.0 - self.lift, width: JUMP_SIZE, height: JUMP_SIZE }
+    }
+
+    fn draw_arrow(&self, renderer: &mut iced::Renderer, bounds: Rectangle, cursor: mouse::Cursor) {
+        use iced::advanced::Renderer as _;
+        let at = self.arrow(bounds);
+        let l = crate::style::look();
+        let hot = cursor.is_over(at);
+        renderer.with_layer(bounds, |renderer| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: at,
+                    border: iced::Border { radius: (JUMP_SIZE / 2.0).into(), width: 1.0, color: if hot { l.accent } else { l.hover } },
+                    shadow: iced::Shadow { color: iced::Color { a: 0.35, ..iced::Color::BLACK }, offset: Vector::new(0.0, 2.0), blur_radius: 8.0 },
+                    ..Default::default()
+                },
+                if hot { l.accent } else { l.card },
+            );
+            let icon = if self.jump == Jump::Top { crate::icons::Line::Top } else { crate::icons::Line::Down };
+            let mark = Rectangle { x: at.x + 11.0, y: at.y + 11.0, width: JUMP_SIZE - 22.0, height: JUMP_SIZE - 22.0 };
+            crate::icons::draw_line(renderer, icon, mark, if hot { l.on_accent } else { l.accent2 });
+        });
+    }
 }
 
 fn shifted(cursor: mouse::Cursor, stretch: f32) -> mouse::Cursor {
@@ -220,8 +307,24 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Kinetic<'_, Messa
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
+        if tree.state.downcast_ref::<State>().far
+            && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)))
+            && cursor.is_over(self.arrow(bounds))
+        {
+            self.start_jump(tree, shell);
+            return;
+        }
+        if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event
+            && tree.state.downcast_ref::<State>().far
+        {
+            // The arrow lights up under the pointer.
+            shell.request_redraw();
+        }
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if cursor.is_over(bounds) {
+                    tree.state.downcast_mut::<State>().jumping = None;
+                }
                 let over = cursor.position_over(bounds);
                 let now = Instant::now();
                 let pad = {
@@ -302,7 +405,19 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Kinetic<'_, Messa
                 let c = shifted(cursor, tree.state.downcast_ref::<State>().stretch);
                 self.content.as_widget_mut().update(&mut tree.children[0], event, layout, c, renderer, clipboard, shell, viewport);
 
+                let way = self.way(tree, layout, renderer);
+                if let Some(last) = tree.state.downcast_ref::<State>().jumping {
+                    let dt = now.saturating_duration_since(last).as_secs_f32().clamp(0.008, 0.05);
+                    let step = if crate::anim::enabled() { jump_step(way, dt) } else { way };
+                    if way != 0.0 {
+                        self.scroll_child(tree, step, bounds.center(), layout, renderer, clipboard, shell, viewport);
+                    }
+                    let state = tree.state.downcast_mut::<State>();
+                    state.jumping = (way.abs() > 1.0 && step != way).then_some(*now);
+                    shell.request_redraw();
+                }
                 let state = tree.state.downcast_mut::<State>();
+                state.far = way.abs() > JUMP_AFTER && bounds.width > 200.0 && bounds.height > 200.0;
                 if !state.animating() {
                     return;
                 }
@@ -369,6 +484,14 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Kinetic<'_, Messa
                     state.carry = 0.0;
                 }
                 self.content.as_widget_mut().update(&mut tree.children[0], event, layout, c, renderer, clipboard, shell, viewport);
+                // Home (End in a chat): the same as the arrow, unless a text field took it.
+                if let Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(key), .. }) = event {
+                    use iced::keyboard::key::Named;
+                    let wanted = if self.jump == Jump::Top { Named::Home } else { Named::End };
+                    if *key == wanted && !shell.is_event_captured() && cursor.is_over(bounds) {
+                        self.start_jump(tree, shell);
+                    }
+                }
             }
         }
     }
@@ -383,13 +506,17 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Kinetic<'_, Messa
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let stretch = tree.state.downcast_ref::<State>().stretch;
+        let state = tree.state.downcast_ref::<State>();
+        let stretch = state.stretch;
+        let bounds = layout.bounds();
         if stretch.abs() < 0.3 {
             self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+            if state.far {
+                self.draw_arrow(renderer, bounds, cursor);
+            }
             return;
         }
         use iced::advanced::Renderer as _;
-        let bounds = layout.bounds();
         renderer.with_layer(bounds, |renderer| {
             renderer.with_translation(Vector::new(0.0, stretch.round()), |renderer| {
                 self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, shifted(cursor, stretch), viewport);
@@ -398,7 +525,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Kinetic<'_, Messa
     }
 
     fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &iced::Renderer) -> mouse::Interaction {
-        let stretch = tree.state.downcast_ref::<State>().stretch;
+        let state = tree.state.downcast_ref::<State>();
+        let stretch = state.stretch;
+        if state.far && cursor.is_over(self.arrow(layout.bounds())) {
+            return mouse::Interaction::Pointer;
+        }
         self.content.as_widget().mouse_interaction(&tree.children[0], layout, shifted(cursor, stretch), viewport, renderer)
     }
 

@@ -7,6 +7,7 @@ use std::time::Duration;
 use iced::widget::{button, column, container, row, text, text_input, Column};
 use iced::{Alignment, Element, Length, Task};
 
+use crate::icons::{self, Line};
 use crate::store::{self, TorMode};
 use crate::{groups, net, settings_heading, settings_hint, style, tr, App, Message, SettingsTab};
 
@@ -249,7 +250,7 @@ impl App {
                         self.state_dot(&url),
                         chip(read, tr("Read", "Lesen"), n(NetMsg::Toggle(url.clone(), false))),
                         chip(write, tr("Write", "Schreiben"), n(NetMsg::Toggle(url.clone(), true))),
-                        button(text("✕").size(12)).padding([3, 9]).style(style::ghost).on_press(n(NetMsg::Remove(url.clone()))),
+                        button(icons::line(Line::Close, 14.0)).padding([3, 9]).style(style::ghost).on_press(n(NetMsg::Remove(url.clone()))),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -295,7 +296,7 @@ impl App {
                     row![
                         text(url.trim_start_matches("wss://").to_string()).size(13).width(Length::Fill),
                         self.state_dot(&url),
-                        button(text("✕").size(12)).padding([3, 9]).style(style::ghost).on_press(n(NetMsg::StartRemove(url.clone()))),
+                        button(icons::line(Line::Close, 14.0)).padding([3, 9]).style(style::ghost).on_press(n(NetMsg::StartRemove(url.clone()))),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),

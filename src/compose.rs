@@ -142,9 +142,29 @@ pub fn mentions_me(event: &Event, me: &PublicKey) -> bool {
     tagged || pieces(&event.content, &[]).iter().any(|p| matches!(p, Piece::Mention(p) if p == me))
 }
 
+/// The hashtag a word is ("#Nostr," → "Nostr"); "#1" or "#" is none.
+pub fn hashtag(word: &str) -> Option<&str> {
+    let tag = word.trim().strip_prefix('#')?;
+    let end = tag.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '-').unwrap_or(tag.len());
+    let rest = &tag[end..];
+    let tag = &tag[..end];
+    // "#a/b" or "#a#b" is something else.
+    (tag.chars().any(char::is_alphabetic) && rest.chars().all(|c| c.is_ascii_punctuation() && c != '#' && c != '/')).then_some(tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashtags_in_texts() {
+        assert_eq!(hashtag("#Nostr, "), Some("Nostr"));
+        assert_eq!(hashtag("#grün."), Some("grün"));
+        assert_eq!(hashtag("#1"), None);
+        assert_eq!(hashtag("#"), None);
+        assert_eq!(hashtag("a#b"), None);
+        assert_eq!(hashtag("#a/b"), None);
+    }
 
     #[test]
     fn tokens() {
