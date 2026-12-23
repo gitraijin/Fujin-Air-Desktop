@@ -1,6 +1,7 @@
 [package]
 name = "fujin-air-desktop"
 version = "0.2.10"
+license = "AGPL-3.0-only"
 edition = "2024"
 
 [features]

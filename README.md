@@ -130,5 +130,5 @@ accounts, profiles and DMs. Group relays are still the real ones.
 
 ## License
 
-AGPL-3.0. Manrope and Noto Color Emoji fonts: SIL Open Font License
+[AGPL-3.0-only](LICENSE). Manrope and Noto Color Emoji fonts: SIL Open Font License
 (`assets/fonts/NotoColorEmoji-LICENSE.txt`).

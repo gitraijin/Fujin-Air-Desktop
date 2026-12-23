@@ -1,7 +1,7 @@
 # AGENTS.md – Fujin Air Desktop
 
 Arbeitsanweisungen für Agenten in diesem Repo (Rust/Iced Nostr-Client,
-AGPL-3.0). Sprache der Commits: Englisch, klein und fokussiert
+AGPL-3.0-only). Sprache der Commits: Englisch, klein und fokussiert
 (Stil `release: bump version to 0.2.3`, `media: fullscreen video mode`).
 
 ## Bauen und Testen
