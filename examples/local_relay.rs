@@ -12,7 +12,7 @@ use nostr_sdk::prelude::*;
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let auth_dm = std::env::var("FUJIN_AUTH_DM").is_ok_and(|v| v == "1");
-    let relay = LocalRelay::builder().port(7777).auth_dm(auth_dm).build();
+    let relay = LocalRelay::builder().port(7777).auth_dm(auth_dm).rate_limit(RateLimit { max_reqs: 500, notes_per_minute: 100_000 }).build();
     relay.run().await?;
     println!("listening on {}", relay.url().await);
     tokio::signal::ctrl_c().await?;
