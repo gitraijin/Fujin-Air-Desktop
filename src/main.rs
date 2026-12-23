@@ -5,6 +5,7 @@
 
 mod anim;
 mod call_ui;
+mod screen_ui;
 mod calls;
 mod compose;
 mod console;
@@ -429,6 +430,8 @@ enum Section {
     Reader,
     /// Search everything: people, notes, groups, messages.
     Search,
+    /// The screen somebody shares in our call.
+    Screen,
     /// Geek mode: live logs and a command line.
     Console,
 }
@@ -465,6 +468,8 @@ enum Overlay {
     Shortcuts,
     /// Someone is calling.
     IncomingCall,
+    /// Choosing the screen or window to share.
+    ShareScreen,
     /// Marking a part of the window (snipping tool).
     Snip,
     /// A zap (NIP-57): the recipient's lightning address, the amount and the
@@ -1277,6 +1282,9 @@ impl App {
         if self.video_visible() {
             subs.push(iced::time::every(Duration::from_millis(66)).map(|_| Message::Media(media_ui::MediaMsg::FrameTick)));
         }
+        if self.screen_visible() {
+            subs.push(iced::time::every(Duration::from_millis(66)).map(|_| Message::Call(call_ui::CallMsg::Screen(screen_ui::ScreenMsg::FrameTick))));
+        }
         if self.settings.presence.as_deref().is_some_and(|p| p != "offline") {
             subs.push(iced::time::every(Duration::from_secs(3000)).map(|_| Message::Media(media_ui::MediaMsg::RefreshPresence)));
         }
@@ -1603,7 +1611,7 @@ impl App {
                         || (m.file.is_none() && m.emoji.is_empty() && dm_route::emoji_only(&m.text).is_some())
                 })
             }),
-            Section::Home | Section::Notifications | Section::Live | Section::Music | Section::Profile | Section::Search | Section::Reader | Section::Console => false,
+            Section::Home | Section::Notifications | Section::Live | Section::Music | Section::Profile | Section::Search | Section::Reader | Section::Screen | Section::Console => false,
             Section::Feed => {
                 let shown = self.feeds.get(&self.feed_tab).map(|f| f.shown.iter().take(60).collect::<Vec<_>>()).unwrap_or_default();
                 shown.into_iter().chain(self.thread_ids.iter()).filter_map(|id| self.notes.get(id)).any(|e| {
@@ -2939,6 +2947,8 @@ impl App {
                     return self.update(Message::CloseMenu);
                 } else if self.media.fullscreen {
                     return self.update(Message::Media(media_ui::MediaMsg::ToggleFullscreen));
+                } else if self.call.screen.full && self.overlay.is_none() {
+                    return self.update_screen(screen_ui::ScreenMsg::Fullscreen);
                 } else if matches!(self.overlay, Some(Overlay::IncomingCall)) {
                     // Esc does not decline a call by accident; the card stays.
                 } else if self.snip.as_ref().is_some_and(|s| s.typing()) {
@@ -2956,7 +2966,7 @@ impl App {
                 } else if self.console.nip_open() {
                     // Esc closes the NIP panel, not the whole console.
                     self.console.close_nip();
-                } else if self.section == Section::Console {
+                } else if matches!(self.section, Section::Console | Section::Screen) {
                     return self.update(Message::Media(media_ui::MediaMsg::Back));
                 } else if let Some(g) = self.group.clone().filter(|_| self.section == Section::Groups) {
                     // Discord: Esc marks the channel read.
@@ -3186,6 +3196,7 @@ impl App {
                     Code::KeyD if mods.command() && mods.shift() && self.in_call() => Some(Message::Call(call_ui::CallMsg::ToggleDeafen)),
                     Code::KeyS if mods.command() && mods.shift() && self.snip.is_none() => Some(Message::Snip(snip::SnipMsg::Start)),
                     // F11: the playing video goes fullscreen (and back).
+                    Code::F11 if self.section == Section::Screen => Some(Message::Call(call_ui::CallMsg::Screen(screen_ui::ScreenMsg::Fullscreen))),
                     Code::F11 => Some(Message::Media(media_ui::MediaMsg::ToggleFullscreen)),
                     // F12: the console (geek mode) opens and closes.
                     Code::F12 if self.session.is_some() => Some(if self.section == Section::Console { Message::Media(media_ui::MediaMsg::Back) } else { Message::Console(console::ConsoleMsg::Show) }),
@@ -4321,6 +4332,7 @@ impl App {
                     self.window_focused = false;
                     // The window came back un-fullscreened (or gone to the tray).
                     self.media.fullscreen = false;
+                    self.call.screen.full = false;
                 }
             }
             Message::SetTray(what, on) => return self.set_tray(what, on),
@@ -4731,6 +4743,10 @@ impl App {
         if self.media.fullscreen && self.media.now.is_some() {
             return self.view_fullscreen_video();
         }
+        // Their screen too, but a call coming in still shows over it.
+        if self.call.screen.full && self.section == Section::Screen && self.overlay.is_none() {
+            return self.view_screen();
+        }
         let base = match self.section {
             Section::Home => row![self.view_rail(), self.view_home_side(), self.view_home()],
             Section::Groups if self.group.is_none() => row![self.view_rail(), self.view_home_side(), self.view_home()],
@@ -4764,6 +4780,7 @@ impl App {
             }
             Section::Reader => row![self.view_rail(), self.view_home_side(), self.view_reading()],
             Section::Console => row![self.view_rail(), self.view_console()],
+            Section::Screen => row![self.view_rail(), self.view_dm_list(), self.view_screen()],
             Section::Feed => {
                 let narrow = self.layout_width() < 1150.0;
                 let mut r = row![self.view_rail()];
@@ -4800,6 +4817,7 @@ impl App {
                     Overlay::Switcher => self.view_switcher(),
                     Overlay::Shortcuts => self.view_shortcuts(),
                     Overlay::IncomingCall => self.view_incoming(),
+                    Overlay::ShareScreen => self.view_share_dialog(),
                     Overlay::Snip => return anim::appear(self.view_snip(), self.anim_overlay, anim::Kind::Pop),
                     Overlay::Zap(form) => self.view_zap(form),
                 };
@@ -7201,8 +7219,10 @@ impl App {
             row![
                 mouse_area(self.avatar(&peer, 36)).on_press(Message::OpenUser(peer)).interaction(iced::mouse::Interaction::Pointer),
                 ident.width(Length::Fill),
-                self.dm_call_button(peer),
             ]
+            // Before the phone, which then stays where it was clicked.
+            .push(self.share_button().filter(|_| self.call.target.as_ref().is_some_and(|t| matches!(t, call_ui::CallTarget::Direct { peer: p, .. } if *p == peer))))
+            .push(self.dm_call_button(peer))
             .spacing(12)
             .align_y(Alignment::Center),
         )

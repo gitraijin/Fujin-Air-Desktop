@@ -20,6 +20,8 @@ use crate::store::VoiceSettings;
 mod audio;
 #[cfg(feature = "calls")]
 mod engine;
+#[cfg(feature = "calls")]
+mod screen;
 
 /// Kind of the encrypted call signals (offer, answer, ICE candidates, hang up).
 pub const SIGNAL_KIND: u16 = 25050;
@@ -53,7 +55,69 @@ pub enum CallEvent {
     Level { level: f32, gate_open: bool, voice: f32 },
     /// A signal for the peer of a direct call: send it over Nostr.
     Signal { peer: String, json: String },
+    Share(Share),
     Error(String),
+}
+
+/// Screen sharing in a direct call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Share {
+    /// Their app can show and share screens (older versions cannot).
+    Possible,
+    /// They see my screen from now on, or not any more (why, if I did not stop it).
+    Mine(bool, Option<String>),
+    /// They share theirs, or stopped.
+    Theirs(bool),
+}
+
+/// Something to share.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShareSource {
+    /// A window (true) or a whole screen; None: the desktop asks (Wayland).
+    pub window: Option<bool>,
+    pub id: u64,
+    /// The window's title; screens often have none.
+    pub title: String,
+}
+
+/// One picture of a shared screen, RGBA.
+#[derive(Clone)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub seq: u64,
+}
+
+/// The latest picture of their screen, and a small one of mine.
+#[cfg(feature = "calls")]
+static THEIRS: screen::Slot = screen::Slot(std::sync::Mutex::new((0, None)));
+#[cfg(feature = "calls")]
+static MINE: screen::Slot = screen::Slot(std::sync::Mutex::new((0, None)));
+
+/// The next picture of a shared screen (`mine`: the small one of my own).
+pub fn screen_picture(mine: bool, seen: u64) -> Option<Picture> {
+    #[cfg(feature = "calls")]
+    {
+        if mine { &MINE } else { &THEIRS }.take(seen)
+    }
+    #[cfg(not(feature = "calls"))]
+    {
+        let _ = (mine, seen);
+        None
+    }
+}
+
+/// The screens and windows I can share. Blocks for a moment.
+pub fn share_sources() -> Vec<ShareSource> {
+    #[cfg(feature = "calls")]
+    {
+        screen::sources()
+    }
+    #[cfg(not(feature = "calls"))]
+    {
+        Vec::new()
+    }
 }
 
 /// A TURN server with its login: it passes the (encrypted) call on.
@@ -123,6 +187,8 @@ pub enum Command {
     /// A signal from the peer (answer, candidate, hangup).
     Remote { peer: String, json: String },
     Hangup,
+    /// Share this, or stop sharing (None).
+    Share(Option<ShareSource>),
     Mute(bool),
     Deafen(bool),
     PushToTalk(bool),

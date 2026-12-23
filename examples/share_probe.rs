@@ -1,12 +1,7 @@
 //! Screen sharing, tried out: takes the screen, sends it as video over a real
 //! WebRTC connection (both ends in this program) and counts what arrives.
 //!
-//!     cargo rustc --example share_probe --features share-probe -- \
-//!         -C link-args="-lgio-2.0 -lgobject-2.0 -lglib-2.0"
-//!     ./target/debug/examples/share_probe [seconds]
-//!
-//! libwebrtc's screen capture calls GLib on Linux (the choice of the screen
-//! under Wayland), which nothing else here links.
+//!     cargo run --example share_probe [seconds]
 use std::sync::{Arc, Mutex, atomic::{AtomicU32, Ordering}};
 use std::time::{Duration, Instant};
 

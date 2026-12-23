@@ -54,6 +54,7 @@ pub struct CallUi {
     pub volumes: HashMap<String, f32>,
     pub since: Option<Instant>,
     pub ptt_down: bool,
+    pub screen: crate::screen_ui::ScreenUi,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +96,7 @@ pub enum CallMsg {
     Voice(VoiceEdit),
     PushToTalk(bool),
     Volume(String, f32),
+    Screen(crate::screen_ui::ScreenMsg),
     /// Every second while a call is live: the call timer.
     Tick,
 }
@@ -209,10 +211,12 @@ impl App {
                 self.call.status = None;
                 self.call.participants.clear();
                 self.call.since = None;
+                let screens = self.end_screens();
                 // Taken, but the engine did not have it yet: tell them.
                 if let Some(inc) = self.call.answering.take() {
-                    return self.reject_call(inc.peer, inc.call_id);
+                    return Task::batch([screens, self.reject_call(inc.peer, inc.call_id)]);
                 }
+                return screens;
             }
             CallMsg::ToggleMute => {
                 self.call.muted = !self.call.muted;
@@ -321,7 +325,8 @@ impl App {
                 self.call.volumes.insert(id.clone(), v);
                 calls::command(Command::Volume(id, v));
             }
-            CallMsg::Tick => {}
+            CallMsg::Screen(m) => return self.update_screen(m),
+            CallMsg::Tick => self.refresh_preview(),
         }
         Task::none()
     }
@@ -392,7 +397,11 @@ impl App {
                     }
                     _ => {}
                 }
-                self.call.status = if matches!(s, Status::Ended(_)) { None } else { Some(s) };
+                if matches!(s, Status::Ended(_)) {
+                    self.call.status = None;
+                    return self.end_screens();
+                }
+                self.call.status = Some(s);
             }
             CallEvent::Participants(list) => {
                 for p in &list {
@@ -411,6 +420,7 @@ impl App {
                 let Ok(peer) = PublicKey::from_hex(&peer) else { return Task::none() };
                 return Task::perform(net::send_call_signal(peer, json, self.dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)));
             }
+            CallEvent::Share(s) => return self.update_screen(crate::screen_ui::ScreenMsg::Event(s)),
             CallEvent::Error(e) => {
                 self.call.error = Some(e.clone());
                 self.toast = Some((format!("⚠ {e}"), Instant::now()));
@@ -549,8 +559,10 @@ impl App {
                 icon(if self.call.deafened { Line::Deaf } else { Line::Music }, self.call.deafened, tr("Deafen (Ctrl+Shift+D)", "Taub (Strg+Umschalt+D)"), Message::Call(CallMsg::ToggleDeafen)),
                 icon(Line::Settings, false, tr("Voice settings", "Spracheinstellungen"), Message::OpenSettingsTab(crate::SettingsTab::Voice)),
             ]
+            .push(self.share_button())
             .spacing(4),
         ]
+        .push(self.view_share_state())
         .spacing(6);
         if self.settings.voice.push_to_talk {
             col = col.push(

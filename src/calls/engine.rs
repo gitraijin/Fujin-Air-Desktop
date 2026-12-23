@@ -1,6 +1,6 @@
 //! The call engine: one call at a time, a LiveKit room or a direct call.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,15 +13,19 @@ use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::ice_candidate::IceCandidate;
 use livekit::webrtc::media_stream_track::MediaStreamTrack;
+use livekit::webrtc::video_source::{VideoResolution, native::NativeVideoSource};
 use livekit::webrtc::peer_connection::{AnswerOptions, OfferOptions, PeerConnection, PeerConnectionState};
 use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use livekit::webrtc::peer_connection_factory::{ContinualGatheringPolicy, IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration};
+use livekit::webrtc::rtp_parameters::DegradationPreference;
+use livekit::webrtc::rtp_sender::RtpSender;
 use livekit::webrtc::session_description::{SdpType, SessionDescription};
 use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::audio::{self, Shared, FRAME, RATE};
-use super::{emit, relay_only, server_line, CallEvent, Command, Participant, Status, Turn};
+use super::screen::{self, Capture, Report};
+use super::{emit, relay_only, server_line, CallEvent, Command, Participant, Share, Status, Turn};
 use crate::store::VoiceSettings;
 
 /// How long a direct call rings before it gives up.
@@ -53,6 +57,8 @@ enum Internal {
     Left(String),
     Ended(String),
     Connected,
+    /// From the capture with this number.
+    Screen(u64, Report),
 }
 
 enum Active {
@@ -70,7 +76,45 @@ enum Active {
         /// My candidates so far. While it rings the other app may not keep
         /// them, so they go out once more after the answer.
         sent: Arc<Mutex<Vec<String>>>,
+        screen: Screen,
     },
+}
+
+/// The screens in a direct call.
+struct Screen {
+    /// My end of the video line (None: their app has none).
+    line: Option<Line>,
+    /// What I share, with its number, and its track (it goes on the line with
+    /// the first picture).
+    mine: Option<(u64, Capture, MediaStreamTrack)>,
+    /// They see it (they were told).
+    told: bool,
+    /// They say they share.
+    theirs: Arc<AtomicBool>,
+    /// Numbers of the last "share" signal out and in: relays may mix up the order.
+    out: u64,
+    seen: u64,
+}
+
+impl Screen {
+    fn new(line: Option<Line>, theirs: Arc<AtomicBool>) -> Self {
+        Self { line, mine: None, told: false, theirs, out: 0, seen: 0 }
+    }
+
+    /// Tells the other side whether my screen is on.
+    fn tell(&mut self, peer: &str, call: &str, on: bool) {
+        self.told = on;
+        self.out += 1;
+        emit(CallEvent::Signal { peer: peer.to_string(), json: json!({"type": "share", "call": call, "on": on, "n": self.out}).to_string() });
+    }
+
+    fn stop(&mut self) {
+        self.mine = None;
+        if let Some(line) = &self.line {
+            let _ = line.sender.set_track(Some(line.quiet.clone()));
+        }
+        super::MINE.clear();
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +128,8 @@ struct Engine {
     people: Arc<Mutex<Vec<String>>>,
     ringing_since: Option<Instant>,
     muted: bool,
+    /// Numbers the captures: a late report of a stopped one must not count.
+    captures: u64,
 }
 
 impl Engine {
@@ -202,33 +248,41 @@ impl Engine {
             Command::Call { peer, call_id, relay } => {
                 self.end(None).await;
                 emit(CallEvent::Status(Status::Connecting));
-                let (pc, factory, sent) = self.direct(&peer, &call_id, relay, itx.clone())?;
+                let (pc, factory, sent, theirs) = self.direct(&peer, &call_id, relay, itx.clone())?;
                 self.add_mic(&pc, &factory)?;
+                // The line for screens: nothing runs over it until somebody
+                // shares, and then nothing has to be agreed on again.
+                let line = video_line(&pc, &factory)?;
                 // The default (Some(false)) would make the offer send-only: no audio back.
                 let options = OfferOptions { offer_to_receive_audio: None, offer_to_receive_video: None, ..OfferOptions::default() };
                 let offer = pc.create_offer(options).await.map_err(|e| e.to_string())?;
                 pc.set_local_description(offer.clone()).await.map_err(|e| e.to_string())?;
                 emit(CallEvent::Signal { peer: peer.clone(), json: json!({"type": "offer", "call": call_id, "sdp": offer.to_string(), "media": "audio"}).to_string() });
-                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: false, pending: Vec::new(), sent });
+                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: false, pending: Vec::new(), sent, screen: Screen::new(Some(line), theirs) });
                 self.ringing_since = Some(Instant::now());
                 emit(CallEvent::Status(Status::Ringing));
             }
             Command::Answer { peer, call_id, offer, relay } => {
                 self.end(None).await;
                 emit(CallEvent::Status(Status::Connecting));
-                let (pc, factory, sent) = self.direct(&peer, &call_id, relay, itx.clone())?;
+                let (pc, factory, sent, theirs) = self.direct(&peer, &call_id, relay, itx.clone())?;
                 let desc = SessionDescription::parse(&offer, SdpType::Offer).map_err(|e| e.to_string())?;
                 pc.set_remote_description(desc).await.map_err(|e| e.to_string())?;
                 // The microphone after the offer: it then rides on the offered
                 // audio transceiver (send and receive), not on a new one that
                 // the answer would leave out.
                 self.add_mic(&pc, &factory)?;
+                let line = if screen::both_ways(&offer) { Some(video_line(&pc, &factory)?) } else { None };
                 let answer = pc.create_answer(AnswerOptions::default()).await.map_err(|e| e.to_string())?;
                 pc.set_local_description(answer.clone()).await.map_err(|e| e.to_string())?;
                 emit(CallEvent::Signal { peer: peer.clone(), json: json!({"type": "answer", "call": call_id, "sdp": answer.to_string()}).to_string() });
-                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: true, pending: Vec::new(), sent });
+                self.call = Some(Active::Direct { pc, _factory: factory, peer, call_id, remote_set: true, pending: Vec::new(), sent, screen: Screen::new(line.clone(), theirs) });
+                if line.is_some() {
+                    emit(CallEvent::Share(Share::Possible));
+                }
             }
             Command::Remote { peer, json } => self.on_remote(&peer, &json).await?,
+            Command::Share(what) => self.share(what, itx)?,
             Command::Hangup => {
                 if let Some(Active::Direct { peer, call_id, .. }) = &self.call {
                     emit(CallEvent::Signal { peer: peer.clone(), json: json!({"type": "hangup", "call": call_id}).to_string() });
@@ -241,7 +295,7 @@ impl Engine {
 
     async fn on_remote(&mut self, from: &str, text: &str) -> Result<(), String> {
         let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        let Some(Active::Direct { pc, peer, call_id, remote_set, pending, sent, .. }) = self.call.as_mut() else { return Ok(()) };
+        let Some(Active::Direct { pc, peer, call_id, remote_set, pending, sent, screen, .. }) = self.call.as_mut() else { return Ok(()) };
         if peer != from || v.get("call").and_then(|c| c.as_str()) != Some(call_id.as_str()) {
             return Ok(());
         }
@@ -260,6 +314,21 @@ impl Engine {
                 }
                 self.ringing_since = None;
                 emit(CallEvent::Status(Status::Connecting));
+                if screen::both_ways(sdp) {
+                    emit(CallEvent::Share(Share::Possible));
+                } else {
+                    screen.line = None;
+                }
+            }
+            "share" => {
+                let on = v.get("on").and_then(|o| o.as_bool()).unwrap_or(false);
+                let n = v.get("n").and_then(|n| n.as_u64()).unwrap_or(0);
+                if n > screen.seen {
+                    screen.seen = n;
+                    screen.theirs.store(on, Ordering::Relaxed);
+                    super::THEIRS.clear();
+                    emit(CallEvent::Share(Share::Theirs(on)));
+                }
             }
             "candidate" => {
                 let cand = v.get("candidate").and_then(|s| s.as_str()).unwrap_or("");
@@ -299,6 +368,45 @@ impl Engine {
                 emit(CallEvent::Status(Status::Live));
             }
             Internal::Ended(reason) => self.end(Some(reason)).await,
+            Internal::Screen(n, report) => {
+                let Some(Active::Direct { peer, call_id, screen, .. }) = self.call.as_mut() else { return };
+                let Some((_, _, track)) = screen.mine.as_ref().filter(|m| m.0 == n) else { return };
+                match report {
+                    Report::Started => {
+                        let Some(line) = &screen.line else { return };
+                        if let Err(e) = line.sender.set_track(Some(track.clone())) {
+                            screen.stop();
+                            emit(CallEvent::Share(Share::Mine(false, Some(e.to_string()))));
+                            return;
+                        }
+                        trace("screen on the line");
+                        let mut p = line.sender.parameters();
+                        // Text must stay readable: rather fewer pictures than blurred ones.
+                        p.set_degradation_preference(DegradationPreference::MaintainResolution);
+                        for e in &mut p.encodings {
+                            e.max_bitrate = Some(screen::MAX_BITRATE);
+                            e.max_framerate = Some(screen::RATE);
+                        }
+                        if let Err(e) = line.sender.set_parameters(p) {
+                            trace(format!("video parameters: {e}"));
+                        }
+                        screen.tell(peer, call_id, true);
+                        emit(CallEvent::Share(Share::Mine(true, None)));
+                    }
+                    Report::Ended { started } => {
+                        screen.stop();
+                        if screen.told {
+                            screen.tell(peer, call_id, false);
+                        }
+                        let why = if started {
+                            crate::tr("Screen sharing ended: the window was closed.", "Bildschirmteilen beendet: Das Fenster wurde geschlossen.")
+                        } else {
+                            crate::tr("The screen could not be shared.", "Der Bildschirm konnte nicht geteilt werden.")
+                        };
+                        emit(CallEvent::Share(Share::Mine(false, Some(why.into()))));
+                    }
+                }
+            }
         }
     }
 
@@ -330,7 +438,12 @@ impl Engine {
             Some(Active::Room { room }) => {
                 let _ = room.close().await;
             }
-            Some(Active::Direct { pc, .. }) => pc.close(),
+            Some(Active::Direct { pc, mut screen, .. }) => {
+                screen.stop();
+                screen.theirs.store(false, Ordering::Relaxed);
+                super::THEIRS.clear();
+                pc.close();
+            }
             None => {
                 if reason.is_none() {
                     return;
@@ -442,17 +555,24 @@ impl Engine {
         let shared = self.ensure_audio();
         let handle = tokio::runtime::Handle::current();
         let id = peer.to_string();
+        let theirs = Arc::new(AtomicBool::new(false));
+        let on = theirs.clone();
         pc.on_track(Some(Box::new(move |ev| {
             trace(format!("track from {}", &id[..8]));
-            if let MediaStreamTrack::Audio(a) = ev.track {
-                let shared = shared.clone();
-                let id = id.clone();
-                handle.spawn(async move {
-                    let mut stream = NativeAudioStream::new(a, RATE as i32, 1);
-                    while let Some(frame) = stream.next().await {
-                        shared.play(&id, &frame.data, frame.num_channels as usize);
-                    }
-                });
+            match ev.track {
+                MediaStreamTrack::Audio(a) => {
+                    let shared = shared.clone();
+                    let id = id.clone();
+                    handle.spawn(async move {
+                        let mut stream = NativeAudioStream::new(a, RATE as i32, 1);
+                        while let Some(frame) = stream.next().await {
+                            shared.play(&id, &frame.data, frame.num_channels as usize);
+                        }
+                    });
+                }
+                MediaStreamTrack::Video(v) => {
+                    handle.spawn(screen::show(v, on.clone()));
+                }
             }
         })));
         let itx2 = itx.clone();
@@ -471,7 +591,7 @@ impl Engine {
         self.people.lock().unwrap().clear();
         self.people.lock().unwrap().push(peer.to_string());
         let _ = itx;
-        Ok((pc, factory, sent))
+        Ok((pc, factory, sent, theirs))
     }
 }
 
@@ -482,10 +602,54 @@ impl Engine {
         pc.add_track(MediaStreamTrack::Audio(track), &["fujin"]).map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    fn share(&mut self, what: Option<super::ShareSource>, itx: &mpsc::UnboundedSender<Internal>) -> Result<(), String> {
+        let Some(Active::Direct { _factory: factory, peer, call_id, screen, .. }) = self.call.as_mut() else { return Ok(()) };
+        // Another choice replaces the first; they see a short gap.
+        screen.stop();
+        if screen.told {
+            screen.tell(peer, call_id, false);
+        }
+        let Some(what) = what else {
+            emit(CallEvent::Share(Share::Mine(false, None)));
+            return Ok(());
+        };
+        if screen.line.is_none() {
+            emit(CallEvent::Share(Share::Mine(false, None)));
+            return Err(crate::tr("Their app is too old for screen sharing.", "Die App der anderen Seite ist zu alt für Bildschirmteilen.").into());
+        }
+        self.captures += 1;
+        let n = self.captures;
+        let itx = itx.clone();
+        let (capture, source) = screen::start(what, move |r| {
+            let _ = itx.send(Internal::Screen(n, r));
+        })?;
+        let track = factory.create_video_track("screen", source);
+        screen.mine = Some((n, capture, MediaStreamTrack::Video(track)));
+        Ok(())
+    }
 }
 
-/// A connection, its factory, and the candidates it has sent.
-type Direct = (PeerConnection, PeerConnectionFactory, Arc<Mutex<Vec<String>>>);
+/// My end of the video line. It always has a track: without one the answer
+/// would not say "both ways", and `RtpSender::set_track(None)` crashes in
+/// webrtc-sys 0.4.
+#[derive(Clone)]
+struct Line {
+    sender: RtpSender,
+    /// On the line while I share nothing.
+    quiet: MediaStreamTrack,
+}
+
+fn video_line(pc: &PeerConnection, factory: &PeerConnectionFactory) -> Result<Line, String> {
+    // "Encoded": the only kind of source that sends nothing by itself.
+    let quiet = NativeVideoSource::new_encoded(VideoResolution { width: 1280, height: 720 });
+    let quiet = MediaStreamTrack::Video(factory.create_video_track("screen", quiet));
+    let sender = pc.add_track(quiet.clone(), &["screen"]).map_err(|e| e.to_string())?;
+    Ok(Line { sender, quiet })
+}
+
+/// A connection, its factory, the candidates it has sent, and whether they share.
+type Direct = (PeerConnection, PeerConnectionFactory, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>);
 
 /// "stun:host:port" and "turn:user:pass@host:port" lines.
 fn ice_servers(text: &str) -> Vec<IceServer> {
@@ -566,6 +730,83 @@ mod tests {
             .await;
             assert!(done.is_ok(), "no connection ({live} of 2 sides, {candidates} candidates)");
             assert!(candidates > 1);
+        });
+    }
+
+    /// Two engines, a call peer to peer, the screen shared one way and then
+    /// the other. Needs an X server with one plain red screen:
+    ///
+    ///     DISPLAY=:77 xsetroot -solid '#ff0000'
+    ///     DISPLAY=:77 cargo test shared_screen -- --ignored
+    #[test]
+    #[ignore = "needs a red screen"]
+    fn shared_screen() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        rt.block_on(async move {
+            let names = ["aaaaaaaaaaaa".to_string(), "bbbbbbbbbbbb".to_string()];
+            let mut events = super::super::events_tx().subscribe();
+            let (ta, ra) = mpsc::unbounded_channel();
+            let (tb, rb) = mpsc::unbounded_channel();
+            std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(Engine::default().run(ra)));
+            std::thread::spawn(move || tokio::runtime::Runtime::new().unwrap().block_on(Engine::default().run(rb)));
+            let tx = [ta, tb];
+            let id = "call".to_string();
+            tx[0].send(Command::Call { peer: names[1].clone(), call_id: id.clone(), relay: None }).unwrap();
+            let screens = super::super::share_sources();
+            println!("{screens:?}");
+            let screen = screens.into_iter().find(|s| s.window == Some(false)).expect("a screen");
+            // Passes the signals on until `want` shows up (None: for a while).
+            let mut run = async |want: Option<CallEvent>, ms: u64| {
+                let done = tokio::time::timeout(Duration::from_millis(ms), async {
+                    loop {
+                        let e = events.recv().await.unwrap();
+                        if want.as_ref().is_some_and(|w| format!("{w:?}") == format!("{e:?}")) {
+                            break;
+                        }
+                        let CallEvent::Signal { peer, json } = e else { continue };
+                        let to = names.iter().position(|n| *n == peer).unwrap();
+                        let from = names[1 - to].clone();
+                        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+                        let cmd = if v["type"] == "offer" {
+                            println!("offer: {} bytes", json.len());
+                            Command::Answer { peer: from, call_id: id.clone(), offer: v["sdp"].as_str().unwrap().into(), relay: None }
+                        } else {
+                            Command::Remote { peer: from, json }
+                        };
+                        tx[to].send(cmd).unwrap();
+                    }
+                })
+                .await;
+                assert!(want.is_none() || done.is_ok(), "never came: {want:?}");
+            };
+            // Both sides know that it works.
+            run(Some(CallEvent::Share(Share::Possible)), 20_000).await;
+            run(Some(CallEvent::Share(Share::Possible)), 20_000).await;
+            run(Some(CallEvent::Status(Status::Live)), 20_000).await;
+            run(None, 1500).await;
+            assert!(super::super::screen_picture(false, 0).is_none(), "a picture before anybody shares");
+            for side in &tx {
+                side.send(Command::Share(Some(screen.clone()))).unwrap();
+                run(Some(CallEvent::Share(Share::Theirs(true))), 10_000).await;
+                let (mut n, mut last) = (0, None);
+                for _ in 0..60 {
+                    run(None, 50).await;
+                    if let Some(p) = super::super::screen_picture(false, 0) {
+                        n += 1;
+                        last = Some(p);
+                    }
+                }
+                let p = last.expect("no picture");
+                let at = ((p.height / 2 * p.width + p.width / 4) * 4) as usize;
+                println!("{n} pictures in 3 s, {} x {}, colour {:?}", p.width, p.height, &p.rgba[at..at + 4]);
+                assert!(p.rgba[at] > 200 && p.rgba[at + 1] < 60 && p.rgba[at + 2] < 60 && p.rgba[at + 3] == 255);
+                assert!(n > 20, "only {n} pictures");
+                assert!(super::super::screen_picture(true, 0).is_some_and(|p| p.width <= 320), "no small picture of mine");
+                side.send(Command::Share(None)).unwrap();
+                run(Some(CallEvent::Share(Share::Theirs(false))), 10_000).await;
+                run(None, 1000).await;
+                assert!(super::super::screen_picture(false, 0).is_none(), "a picture after the end");
+            }
         });
     }
 }
