@@ -4,7 +4,7 @@
 //! The chosen theme lives in a global so every style function can read it
 //! without threading it through all views.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use iced::widget::{button, container, scrollable, text_input};
 use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector, color, font, gradient};
@@ -13,6 +13,7 @@ pub const MANROPE: Font = Font::with_name("Manrope");
 pub const MANROPE_BOLD: Font = Font { weight: font::Weight::Semibold, ..Font::with_name("Manrope") };
 
 /// One theme: colours and how things are drawn.
+#[derive(Clone, Copy)]
 pub struct Look {
     /// Stable id, saved in settings.json.
     pub id: &'static str,
@@ -560,17 +561,71 @@ static READING_LOOKS: [Look; 4] = [
 ];
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
+/// The chosen theme with an accent colour of one's own; null = as it comes.
+static TINTED: AtomicPtr<Look> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Accent colours to put on top of any theme, the same as in the phone app.
+pub const ACCENTS: [&str; 8] = ["#9B4DFF", "#F7931A", "#00F0FF", "#00FF66", "#FF2E97", "#FFB000", "#3D8BFF", "#FF3B3B"];
+
+/// "#RRGGBB" as a colour.
+pub fn hex(s: &str) -> Option<Color> {
+    let digits = s.strip_prefix('#').filter(|d| d.len() == 6 && d.is_ascii())?;
+    let v = u32::from_str_radix(digits, 16).ok()?;
+    Some(Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+/// Mixes two colours: t = 0 gives `a`, t = 1 gives `b`.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let m = |x: f32, y: f32| x + (y - x) * t;
+    Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b), a: 1.0 }
+}
+
+/// Black or white, whichever reads better on `c`.
+pub fn readable_on(c: Color) -> Color {
+    let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    if 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b) > 0.4 { Color::BLACK } else { Color::WHITE }
+}
+
+/// A theme with another accent: the second accent (links, highlights)
+/// becomes a shade of it, the text on it black or white.
+fn tint(base: &Look, accent: Color) -> Look {
+    let accent2 = if base.light { mix(accent, Color::BLACK, 0.25) } else { mix(accent, Color::WHITE, 0.45) };
+    Look { accent, accent2, on_accent: readable_on(accent), ..*base }
+}
 /// 0 = the app's theme, else a reading background (index + 1).
 static READING: AtomicUsize = AtomicUsize::new(0);
 
-/// Choose the theme by id (unknown ids fall back to Fujin).
-pub fn set_look(id: &str) {
-    CURRENT.store(LOOKS.iter().position(|l| l.id == id).unwrap_or(0), Ordering::Relaxed);
+/// Choose the theme by id (unknown ids fall back to Fujin) and, if wanted,
+/// an accent colour of one's own ("#RRGGBB").
+pub fn set_look(id: &str, accent: Option<&str>) {
+    let at = LOOKS.iter().position(|l| l.id == id).unwrap_or(0);
+    CURRENT.store(at, Ordering::Relaxed);
+    // Never freed: styles hold `&'static Look`, and a choice is a few bytes.
+    let tinted = accent.and_then(hex).map_or(std::ptr::null_mut(), |c| Box::into_raw(Box::new(tint(&LOOKS[at], c))));
+    TINTED.store(tinted, Ordering::Release);
 }
 
 /// The theme chosen in the settings, whatever the reading background.
 pub fn chosen() -> &'static Look {
-    &LOOKS[CURRENT.load(Ordering::Relaxed)]
+    // SAFETY: null or a Look leaked in set_look, never changed or freed.
+    unsafe { TINTED.load(Ordering::Acquire).as_ref() }.unwrap_or(&LOOKS[CURRENT.load(Ordering::Relaxed)])
+}
+
+/// The drum logo in the accent colour (as on the phone: ring and face in the
+/// accent, ticks lighter, the skin almost black).
+pub fn mark() -> iced::widget::svg::Handle {
+    const SVG: &str = include_str!("../assets/images/mark.svg");
+    let accent = look().accent;
+    let code = |c: Color| {
+        let [r, g, b, _] = c.into_rgba8();
+        format!("#{r:02X}{g:02X}{b:02X}")
+    };
+    if code(accent) == "#9B4DFF" {
+        return iced::widget::svg::Handle::from_memory(SVG.as_bytes());
+    }
+    let skin = mix(mix(accent, Color::BLACK, 0.86), color!(0x0A0A0A), 0.3);
+    let drawn = SVG.replace("#C4A0FF", &code(mix(accent, Color::WHITE, 0.45))).replace("#160D28", &code(skin)).replace("#9B4DFF", &code(accent));
+    iced::widget::svg::Handle::from_memory(drawn.into_bytes())
 }
 
 /// Reading background by id; "app" (or anything unknown) = the app's theme.
@@ -775,7 +830,13 @@ pub fn pill(_: &Theme, status: button::Status) -> button::Style {
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: if status == button::Status::Hovered { if l.light { Color::WHITE } else { l.bg } } else { l.on_accent },
+        text_color: match status {
+            button::Status::Hovered if l.light => Color::WHITE,
+            button::Status::Hovered => l.bg,
+            // Not on the accent colour here: its text colour could vanish.
+            button::Status::Disabled => muted(),
+            _ => l.on_accent,
+        },
         border: Border { radius: 999.0.into(), ..Border::default() },
         shadow: if l.glow && status != button::Status::Disabled {
             Shadow { color: Color { a: 0.5, ..bg }, offset: Vector::ZERO, blur_radius: 10.0 }
@@ -947,6 +1008,20 @@ pub fn swatch(c: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
         background: Some(Background::Color(c)),
         border: Border { radius: radius.into(), ..Border::default() },
         ..container::Style::default()
+    }
+}
+
+/// A round accent colour to pick; the chosen one wears a ring.
+pub fn accent_dot(fill: Color, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let ring = if selected {
+            look().text
+        } else if matches!(status, button::Status::Hovered) {
+            look().muted
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style { background: Some(Background::Color(fill)), border: Border { radius: 19.0.into(), width: 2.0, color: ring }, ..button::Style::default() }
     }
 }
 
@@ -1140,5 +1215,24 @@ pub fn icon_button(_: &Theme, status: button::Status) -> button::Style {
         text_color: l.text,
         border: Border { radius: 999.0.into(), ..Border::default() },
         ..button::Style::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_on_top_of_a_theme() {
+        for code in ACCENTS {
+            assert!(hex(code).is_some(), "{code}");
+        }
+        assert!(hex("9B4DFF").is_none() && hex("#12345").is_none() && hex("#äöü").is_none());
+        let orange = hex("#F7931A").unwrap();
+        let l = tint(&LOOKS[0], orange);
+        assert_eq!((l.accent, l.bg, l.id), (orange, LOOKS[0].bg, "fujin"));
+        assert_ne!(l.accent2, LOOKS[0].accent2);
+        assert_eq!(readable_on(hex("#00FF66").unwrap()), Color::BLACK);
+        assert_eq!(readable_on(hex("#9B4DFF").unwrap()), Color::WHITE);
     }
 }

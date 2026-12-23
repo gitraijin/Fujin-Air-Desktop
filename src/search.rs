@@ -294,7 +294,7 @@ impl App {
     /// Private messages and chat lines on this computer, newest first.
     fn found_messages(&self, words: &[String]) -> Vec<Hit> {
         let mut out: Vec<Hit> = Vec::new();
-        for (peer, list) in &self.dms {
+        for (peer, list) in self.main_dms() {
             if !self.muted.contains(peer) {
                 out.extend(list.iter().filter(|m| has_words(&m.text, words)).map(|m| Hit { at: m.at, text: m.text.clone(), place: Place::Direct(*peer, m.from_me) }));
             }

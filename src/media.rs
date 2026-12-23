@@ -213,6 +213,7 @@ async fn download(url: &str) -> Result<Vec<u8>, String> {
             return Err("picture too large".into());
         }
     }
+    crate::resources::note_download(bytes.len());
     Ok(bytes)
 }
 

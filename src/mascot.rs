@@ -46,10 +46,7 @@ const TROT: f32 = 0.46;
 const BLINK: f32 = 2.6;
 const FRAME: Duration = Duration::from_millis(40);
 
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let m = |x: f32, y: f32| x + (y - x) * t;
-    Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b), a: 1.0 }
-}
+use crate::style::mix;
 
 fn ink(letter: u8, accent: Color) -> Color {
     match letter {

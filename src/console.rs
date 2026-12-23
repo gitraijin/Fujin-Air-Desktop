@@ -341,6 +341,8 @@ pub enum ConsoleMsg {
     Insert(String),
     /// An answer that needed the network.
     Output(Vec<String>),
+    /// A measurement for `resources`.
+    Resources(Box<crate::resources::Sample>),
     /// The answer from raijinhub.com about the newest version; true = asked
     /// by the app itself (quiet unless there is something new).
     Updated(Result<crate::update::Latest, String>, bool),
@@ -351,7 +353,7 @@ pub enum ConsoleMsg {
 }
 
 /// The commands, for `help` and the help column: (command, what it does).
-fn commands() -> [(&'static str, &'static str); 21] {
+fn commands() -> [(&'static str, &'static str); 23] {
     [
         ("help", tr("this list", "diese Liste")),
         ("clear", tr("empty the console", "Konsole leeren")),
@@ -363,6 +365,8 @@ fn commands() -> [(&'static str, &'static str); 21] {
         ("reconnect", tr("connect all relays again", "alle Relays neu verbinden")),
         ("stats", tr("what the app holds in memory", "was die App im Speicher hält")),
         ("whoami", tr("the logged-in account", "das angemeldete Konto")),
+        ("accounts", tr("which account does what: feed, mailboxes, state", "welches Konto was macht: Feed, Postfächer, Zustand")),
+        ("resources [on|off]", tr("what the app uses now (on/off: the tile)", "was die App gerade verbraucht (on/off: die Kachel)")),
         ("version", tr("app version and system", "App-Version und System")),
         ("settings", tr("settings.json (secrets hidden)", "settings.json (Geheimnisse verborgen)")),
         ("theme <name>", tr("change the look (themes: list)", "Aussehen wechseln (themes: Liste)")),
@@ -477,6 +481,10 @@ impl App {
                 for l in lines {
                     out(l);
                 }
+                self.refresh_console(true);
+            }
+            ConsoleMsg::Resources(s) => {
+                self.resource_lines(&s).into_iter().for_each(out);
                 self.refresh_console(true);
             }
             ConsoleMsg::Tick => self.refresh_console(false),
@@ -619,6 +627,12 @@ impl App {
                     out(if !self.can_sign() { tr("read-only (npub)", "nur lesen (npub)") } else if net::is_remote() { tr("signs with a signer app (NIP-46)", "signiert mit einer Signer-App (NIP-46)") } else { tr("key on this computer", "Schlüssel auf diesem Computer") });
                 }
                 None => out(tr("Not logged in.", "Nicht angemeldet.")),
+            },
+            "accounts" | "konten" => self.account_lines().into_iter().for_each(out),
+            "resources" | "ressourcen" | "res" => match arg.as_str() {
+                "on" | "an" => return Task::done(Message::Resources(crate::resources::ResourceMsg::Show(true))),
+                "off" | "aus" => return Task::done(Message::Resources(crate::resources::ResourceMsg::Show(false))),
+                _ => return Task::perform(measure(), |s| Message::Console(ConsoleMsg::Resources(Box::new(s)))),
             },
             "version" | "ver" | "system" => {
                 out(format!("Fujin Air Desktop {} · {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH));
@@ -922,7 +936,14 @@ impl App {
             body = body.push(self.console_help());
         }
         let state = text(if c.paused { tr("paused", "angehalten") } else { tr("● live", "● live") }).size(12).color(if c.paused { style::muted() } else { Level::Info.color() });
-        let head = page_header(icons::Line::Console, tr("Console · Geek mode", "Konsole · Geek-Modus"), state.into());
+        // Who is signed in: the main account and how many mailboxes beside it.
+        let mut right = row![].spacing(12).align_y(Alignment::Center);
+        if let Some(me) = self.me() {
+            let more = self.mail.extras.len();
+            let who = if more == 0 { self.account_name(&me) } else { format!("{} + {more} {}", self.account_name(&me), tr("more for messages", "weitere für Nachrichten")) };
+            right = right.push(button(text(who).size(12)).padding([3, 10]).style(style::ghost).on_press(Message::Console(ConsoleMsg::Insert("accounts".into()))));
+        }
+        let head = page_header(icons::Line::Console, tr("Console · Geek mode", "Konsole · Geek-Modus"), right.push(state).into());
         container(column![head, body]).width(Length::Fill).height(Length::Fill).style(style::main_bg).into()
     }
 
@@ -1064,6 +1085,18 @@ fn memory_mb() -> Option<f64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
     Some(pages * 4096.0 / 1_048_576.0)
+}
+
+/// One second of measuring, for `resources` without the tile.
+async fn measure() -> crate::resources::Sample {
+    let _ = crate::resources::sample().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    crate::resources::sample().await
+}
+
+/// Files and bytes of the picture cache.
+pub fn picture_cache_size() -> (usize, u64) {
+    cache_dir().map(|d| dir_size(&d.join("images"))).unwrap_or((0, 0))
 }
 
 fn cache_dir() -> Option<std::path::PathBuf> {

@@ -144,6 +144,38 @@ pub fn video_site(url: &str) -> Option<&'static str> {
         .filter(|_| is_video_page(url))
 }
 
+/// The video id of a YouTube link (watch, Shorts, live, youtu.be).
+pub fn youtube_id(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let host = ["www.", "m.", "music."].iter().find_map(|p| host.strip_prefix(p)).unwrap_or(&host);
+    let start = match host {
+        "youtu.be" => path,
+        "youtube.com" => match path.strip_prefix("watch?") {
+            Some(query) => query.split('#').next()?.split('&').find_map(|p| p.strip_prefix("v="))?,
+            None => ["shorts/", "live/", "embed/"].iter().find_map(|p| path.strip_prefix(p))?,
+        },
+        _ => return None,
+    };
+    let id = start.split(['?', '&', '#', '/']).next()?;
+    (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then_some(id)
+}
+
+/// The preview picture of a YouTube video.
+pub fn youtube_picture(id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+}
+
+/// Title and channel of a YouTube video (YouTube's oEmbed service, no key needed).
+pub async fn youtube_title(id: String) -> Option<(String, String)> {
+    let url = format!("https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D{id}");
+    let res = crate::media::http().get(url).send().await.ok()?.error_for_status().ok()?;
+    let body: serde_json::Value = res.json().await.ok()?;
+    let field = |name: &str| body.get(name).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    Some((field("title"), field("author_name"))).filter(|(title, _)| !title.is_empty())
+}
+
 /// Videos of an event: links in the text and NIP-92/NIP-71 imeta entries
 /// with a video type or file ending.
 pub fn event_videos(event: &Event) -> Vec<String> {
@@ -241,11 +273,7 @@ pub fn video_links(text: &str) -> Vec<String> {
         }
         let path = bare.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
         let video = [".mp4", ".webm", ".mov", ".m4v", ".m3u8"].iter().any(|e| path.ends_with(e))
-            || path.starts_with("https://www.youtube.com/watch")
-            || path.starts_with("https://youtube.com/watch")
-            || path.starts_with("https://youtu.be/")
-            || path.starts_with("https://www.youtube.com/live/")
-            || path.starts_with("https://youtube.com/live/")
+            || youtube_id(bare).is_some()
             || path.starts_with("https://www.twitch.tv/")
             || path.starts_with("https://twitch.tv/");
         if video && !out.iter().any(|u| u == bare) {
@@ -256,7 +284,11 @@ pub fn video_links(text: &str) -> Vec<String> {
 }
 
 /// A preview picture for a video from the note's NIP-92 imeta tag ("image …").
+/// Not for YouTube links: their picture comes with the card (see `youtube_picture`).
 pub fn video_preview(event: &Event, url: &str) -> Option<String> {
+    if youtube_id(url).is_some() {
+        return None;
+    }
     event.tags.iter().map(|t| t.as_slice()).filter(|t| t.first().is_some_and(|n| n == "imeta")).find_map(|t| {
         let has = t.iter().any(|v| v.strip_prefix("url ").is_some_and(|u| u.trim() == url));
         if !has {
@@ -295,6 +327,29 @@ pub fn looks_like_junk(content: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn youtube_links() {
+        for url in [
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "https://m.youtube.com/watch?app=desktop&v=aqz-KE-bpKQ&t=65",
+            "https://youtu.be/aqz-KE-bpKQ?si=x",
+            "https://youtube.com/shorts/aqz-KE-bpKQ",
+            "https://www.youtube.com/live/aqz-KE-bpKQ?feature=share",
+        ] {
+            assert_eq!(youtube_id(url), Some("aqz-KE-bpKQ"), "{url}");
+            assert_eq!(video_links(&format!("look: {url}")), [url]);
+        }
+        for url in [
+            "https://www.youtube.com/@name",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://evil.com/?u=https://youtu.be/aqz-KE-bpKQ",
+            "https://youtu.be/aqz-KE-bpKQextra",
+        ] {
+            assert_eq!(youtube_id(url), None, "{url}");
+            assert!(video_links(url).is_empty(), "{url}");
+        }
+    }
+
     #[test]
     fn junk() {
         use super::looks_like_junk;

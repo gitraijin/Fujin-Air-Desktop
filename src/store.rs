@@ -30,6 +30,16 @@ pub struct SavedAccount {
     pub name: Option<String>,
     #[serde(default)]
     pub picture: Option<String>,
+    /// Signed in for private messages too while another account is the main one.
+    #[serde(default)]
+    pub mail: bool,
+}
+
+impl SavedAccount {
+    /// Has a key or a signer app: an npub alone cannot open messages.
+    pub fn can_decrypt(&self) -> bool {
+        self.nsec.is_some() || self.bunker.is_some()
+    }
 }
 
 /// All accounts on this computer and the one in use.
@@ -57,6 +67,7 @@ impl Accounts {
         if let Some(old) = self.list.iter_mut().find(|a| a.pubkey.as_deref() == Some(&key)) {
             account.name = account.name.or(old.name.take());
             account.picture = account.picture.or(old.picture.take());
+            account.mail |= old.mail;
             *old = account;
         } else {
             self.list.push(account);
@@ -130,6 +141,9 @@ pub struct Settings {
     /// Theme id (see style::LOOKS); empty = Fujin.
     #[serde(default)]
     pub theme: Option<String>,
+    /// Accent colour on top of the theme ("#RRGGBB"); None = the theme's own.
+    #[serde(default)]
+    pub accent: Option<String>,
     /// Zoom of the whole app, 1.0 = 100 %.
     #[serde(default)]
     pub zoom: Option<f32>,
@@ -178,6 +192,9 @@ pub struct Settings {
     /// No movements (dialogs popping in, pages gliding).
     #[serde(default)]
     pub animations_off: bool,
+    /// The resource tile (what the app uses) stands beside the page.
+    #[serde(default)]
+    pub resource_tile: bool,
     /// App language ("en", "de", …); None = as the system.
     #[serde(default)]
     pub language: Option<String>,
@@ -204,6 +221,9 @@ pub struct Settings {
     /// Videos in the feed do not play by themselves.
     #[serde(default)]
     pub feed_videos_still: bool,
+    /// YouTube links without picture and title: Google is asked for nothing.
+    #[serde(default)]
+    pub youtube_plain: bool,
     /// Start without a window, only in the tray.
     #[serde(default)]
     pub start_hidden: bool,

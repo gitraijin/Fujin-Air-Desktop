@@ -19,7 +19,7 @@ use crate::search::SearchMsg;
 use crate::store::NotifyLevel;
 use crate::{
     badge, clip1, excerpt, kinetic, letter_avatar, net, rounded, section, store, style, time_label, tr, vscroll, App, Menu,
-    Message, Overlay, Section, MARK_SVG,
+    Message, Overlay, Section,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +88,8 @@ pub struct Notif {
     pub text: String,
     /// The message or note it is about (a reaction's target, a reply itself).
     pub target: Option<EventId>,
+    /// A private message: which mailbox it came to.
+    pub mailbox: crate::mailbox::Who,
 }
 
 /// Width of the side column, open and folded.
@@ -384,7 +386,7 @@ impl App {
                         };
                         return Task::batch([open, Task::done(Message::Ui(UiMsg::JumpTo(target)))]);
                     }
-                    (NotifKind::Message, None) => return self.update(Message::OpenDm(n.from)),
+                    (NotifKind::Message, None) => return self.update(Message::OpenDmIn(n.mailbox, n.from)),
                     _ => {
                         self.section = Section::Feed;
                         let target = match n.kind {
@@ -721,7 +723,7 @@ impl App {
                 let sats = zap_sats(&event);
                 // The zapper is inside the request (description), not the receipt's signer.
                 let from = zap_sender(&event).unwrap_or(event.pubkey);
-                let n = Notif { id: event.id, at: event.created_at.as_secs(), kind: NotifKind::Zap(sats), from, group: None, text: String::new(), target };
+                let n = Notif { id: event.id, at: event.created_at.as_secs(), kind: NotifKind::Zap(sats), from, group: None, text: String::new(), target, mailbox: None };
                 self.push_notif(n);
                 return;
             }
@@ -731,7 +733,7 @@ impl App {
             self.notes.entry(event.id).or_insert(event.clone());
         }
         let text = if event.kind == Kind::TextNote { event.content.clone() } else { String::new() };
-        let n = Notif { id: event.id, at: event.created_at.as_secs(), kind, from: event.pubkey, group: None, text, target };
+        let n = Notif { id: event.id, at: event.created_at.as_secs(), kind, from: event.pubkey, group: None, text, target, mailbox: None };
         let notify = n.at >= self.started_at && !self.settings.notifications_off;
         let title = format!("{} {}", self.name(&n.from), notif_verb(&n.kind));
         let body = n.text.clone();
@@ -748,7 +750,7 @@ impl App {
     pub fn view_rail(&self) -> Element<'_, Message> {
         let home_active = matches!(self.section, Section::Home | Section::Feed);
         // The Fujin logo is the home button (Nostrord's top-left).
-        let logo = button(container(svg(svg::Handle::from_memory(MARK_SVG)).width(34).height(34)).center(Length::Fill))
+        let logo = button(container(svg(style::mark()).width(34).height(34)).center(Length::Fill))
             .width(48)
             .height(48)
             .style(style::rail_icon(home_active))
@@ -2065,7 +2067,7 @@ impl App {
                 out.push((format!("# {name}  ·  {}", g.relay.trim_start_matches("wss://")), Jump::Group(g.clone())));
             }
         }
-        let mut peers: Vec<(&PublicKey, &Vec<net::Dm>)> = self.dms.iter().collect();
+        let mut peers: Vec<(&PublicKey, &Vec<net::Dm>)> = self.main_dms().iter().collect();
         peers.sort_by_key(|(_, l)| std::cmp::Reverse(l.last().map(|m| m.at).unwrap_or(Timestamp::from(0))));
         for (p, _) in peers.into_iter().take(50) {
             let name = self.name(p);

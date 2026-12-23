@@ -137,7 +137,7 @@ impl App {
             SnipMsg::Saved(res) => return self.update(Message::PictureSaved(res)),
             SnipMsg::Edit => {
                 let Some(part) = self.snip_part() else { return Task::none() };
-                let k = self.snip.as_ref().map_or(1.0, |s| s.shot.size.width as f32 / self.layout_width().max(1.0));
+                let k = self.snip.as_ref().map_or(1.0, |s| s.shot.size.width as f32 / self.full_width().max(1.0));
                 if let Some(s) = &mut self.snip {
                     s.edit = Some(Editor::new(part.rgba.to_vec(), part.size.width, part.size.height, k));
                 }
@@ -215,7 +215,7 @@ impl App {
         let s = self.snip.as_ref()?;
         let r = self.snip_rect()?;
         // Layout units → pixels of the picture (zoom and screen scaling in one).
-        let k = s.shot.size.width as f32 / self.layout_width().max(1.0);
+        let k = s.shot.size.width as f32 / self.full_width().max(1.0);
         let region = Rectangle {
             x: (r.x * k).max(0.0) as u32,
             y: (r.y * k).max(0.0) as u32,
@@ -317,7 +317,7 @@ impl App {
         let bar = container(container(bar).padding([8, 12]).style(style::dialog)).center_x(Length::Fill).padding(iced::Padding { top: 14.0, ..iced::Padding::ZERO });
 
         // As big as fits, at most its real size (small snips up to twice).
-        let (aw, ah) = ((self.layout_width() - 60.0).max(100.0), (self.layout_height() - 130.0).max(100.0));
+        let (aw, ah) = ((self.full_width() - 60.0).max(100.0), (self.layout_height() - 130.0).max(100.0));
         let real = 1.0 / e.k;
         let most = if (e.w as f32 * real) < 320.0 && (e.h as f32 * real) < 240.0 { 2.0 * real } else { real };
         let scale = (aw / e.w as f32).min(ah / e.h as f32).min(most);

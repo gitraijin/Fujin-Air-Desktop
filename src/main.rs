@@ -28,7 +28,9 @@ mod tray;
 mod kinetic;
 mod mascot;
 mod red;
+mod resources;
 mod search;
+mod mailbox;
 mod marquee;
 mod media;
 mod media_ui;
@@ -57,7 +59,6 @@ use compose::{Piece, Token};
 use media::Fit;
 use net::{AccountData, DeliveryReport, Dm, DmDraft, DmFile, DmState, EmojiSet, Hop, NetEvent, Outgoing, RelayInfo, Session};
 
-const MARK_SVG: &[u8] = include_bytes!("../assets/images/mark.svg");
 const ICON_PNG: &[u8] = include_bytes!("../assets/images/icon.png");
 const CHAT_LIMIT: usize = 200;
 /// Unread counting looks back at most this far.
@@ -259,6 +260,8 @@ struct App {
     inline_pending: HashSet<String>,
     /// Feed videos on screen now, in the order they came into view.
     feed_videos: Vec<String>,
+    /// Title and channel of YouTube videos by id; None while asked or unknown.
+    youtube: HashMap<String, Option<(String, String)>>,
     /// Where each list was scrolled to (absolute y), to come back to it after
     /// a profile, the reader or a thread: leaving a page drops iced's own state.
     feed_offsets: HashMap<feed::Tab, f32>,
@@ -277,6 +280,10 @@ struct App {
     confirm_new_contacts: bool,
     /// Direct messages by conversation partner, oldest first.
     dms: HashMap<PublicKey, Vec<Dm>>,
+    /// The resource tile's measurements.
+    resources: resources::ResourceState,
+    /// More accounts, signed in for messages only (mailbox.rs).
+    mail: mailbox::Mail,
     /// Inner messages already shown (rumor ids; NIP-04 event ids).
     dm_seen: HashSet<EventId>,
     /// Gift wraps (and NIP-04 events) already being opened.
@@ -831,6 +838,17 @@ enum Message {
     AccountSwitched(String),
     AddAccount,
     CancelAddAccount,
+    Resources(resources::ResourceMsg),
+    /// Add an account for messages only: the main one stays.
+    AddMailAccount,
+    /// Fetch this saved account's messages too (its key, hex).
+    MailAccount(String, bool),
+    MailOpened(PublicKey, Result<net::MailInfo, String>),
+    /// Show this mailbox (None = the main account's).
+    Mailbox(mailbox::Who),
+    OpenDmIn(mailbox::Who, PublicKey),
+    /// An answer for one mailbox, whichever is on screen.
+    For(mailbox::Who, Box<Message>),
     RemoveAccount(String),
     Repost(Box<Event>),
     Reposted(EventId, Result<Event, String>),
@@ -858,6 +876,7 @@ enum Message {
     OpenSettings,
     SettingsTab(SettingsTab),
     SetTheme(&'static str),
+    SetAccent(Option<&'static str>),
     /// App language; None = as the system.
     SetLanguage(Option<&'static str>),
     ToggleAnimations,
@@ -901,6 +920,8 @@ enum Message {
     /// A video card scrolled into view (true) or out of it.
     VideoSeen(String, bool),
     SetFeedVideos(bool),
+    SetYouTube(bool),
+    YouTubeTitle(String, Option<(String, String)>),
     Scrolled(ScrollSpot, f32),
     RestoreScroll,
     Quoted(Vec<Event>),
@@ -932,7 +953,7 @@ impl App {
         i18n::set(settings.language.as_deref());
         draft::set_enter_sends(!settings.enter_newline);
         anim::set_enabled(!settings.animations_off);
-        style::set_look(settings.theme.as_deref().unwrap_or("fujin"));
+        style::set_look(settings.theme.as_deref().unwrap_or("fujin"), settings.accent.as_deref());
         let mut app = App {
             window_size: iced::Size::new(1280.0, 800.0),
             screen: std::cell::Cell::new(iced::Size::ZERO),
@@ -1178,7 +1199,12 @@ impl App {
     }
 
     /// Width the layout has, in zoomed pixels.
+    /// Room for the page: the window without the resource tile.
     fn layout_width(&self) -> f32 {
+        self.full_width() - if self.resources_shown() { resources::WIDTH } else { 0.0 }
+    }
+
+    fn full_width(&self) -> f32 {
         match self.screen.get() {
             s if s.width > 1.0 => s.width,
             _ => self.window_size.width / self.zoom(),
@@ -1257,6 +1283,7 @@ impl App {
         }));
         // Muted videos in the thread: new pictures ~15 times a second; one
         // more tick after they left the screen stops them.
+        subs.extend(self.resources_subscription());
         if let Some(sub) = self.network_subscription() {
             subs.push(sub);
         }
@@ -1314,7 +1341,8 @@ impl App {
         for url in self.accounts.list.iter().filter_map(|a| a.picture.clone()).collect::<Vec<_>>() {
             self.want_image(Fit::Square, &url);
         }
-        let mut tasks = vec![Task::perform(net::load_account(pubkey), move |d| Message::AccountLoaded(pubkey, Box::new(d)))];
+        let mail = self.open_mailboxes();
+        let mut tasks = vec![mail, Task::perform(net::load_account(pubkey), move |d| Message::AccountLoaded(pubkey, Box::new(d)))];
         tasks.extend(self.rail.clone().into_iter().map(|r| self.watch_relay(r)));
         // Open the configured start area (default: "Mein Kreis"), not the
         // groups home. The feed loads in AccountLoaded (the lists are there).
@@ -1358,6 +1386,20 @@ impl App {
             self.images.insert(key.clone(), Img::Loading);
             self.image_queue.push(key);
         }
+    }
+
+    /// Picture and title of a YouTube link whose card is on screen (once per
+    /// video, and only if the setting allows asking Google).
+    fn want_youtube(&mut self, url: &str) -> Task<Message> {
+        let Some(id) = feed::youtube_id(url).filter(|_| !self.settings.youtube_plain).map(str::to_string) else {
+            return Task::none();
+        };
+        self.want_image(Fit::Inline, &feed::youtube_picture(&id));
+        if self.youtube.contains_key(&id) {
+            return Task::none();
+        }
+        self.youtube.insert(id.clone(), None);
+        Task::perform(feed::youtube_title(id.clone()), move |title| Message::YouTubeTitle(id.clone(), title))
     }
 
     /// The picture to draw now: for an animation, the frame for this moment.
@@ -1423,10 +1465,10 @@ impl App {
         }
         self.read_dirty = false;
         let mut markers: HashMap<String, u64> = self.read.iter().map(|(g, t)| (g.code(), *t)).collect();
-        markers.extend(self.dm_read.iter().map(|(p, t)| (format!("dm:{}", p.to_hex()), *t)));
-        markers.insert("dm:*".into(), self.dm_since);
+        markers.extend(self.main_markers());
         markers.insert("notif:*".into(), self.ui.notif_read);
         store::save_read(&me.to_hex(), &markers);
+        self.save_extra_markers();
     }
 
     /// (Re)subscribes to the chat of the saved groups on one relay.
@@ -1863,9 +1905,31 @@ impl App {
     }
 
     /// Keeps a built message for retries and sends it.
+    /// The account just added is for messages only: back to the main one,
+    /// which signs it in beside itself.
+    fn added_for_mail(&mut self, added: PublicKey) -> Option<Task<Message>> {
+        let main = self.mail.adding_for.take()?;
+        let added = added.to_hex();
+        if added != main
+            && let Some(a) = self.accounts.list.iter_mut().find(|a| a.pubkey.as_deref() == Some(&added))
+        {
+            a.mail = a.can_decrypt();
+            if !a.mail {
+                self.toast = Some((tr("An npub can only read public posts: private messages need the nsec or a signer app.", "Ein npub liest nur Öffentliches: private Nachrichten brauchen den nsec oder eine Signer-App.").into(), std::time::Instant::now()));
+            }
+        }
+        self.accounts.active = Some(main.clone());
+        store::save_accounts(&self.accounts);
+        self.adding_account = false;
+        self.saved_remote = None;
+        self.login_input.clear();
+        self.new_key = false;
+        Some(Task::perform(net::reset(), move |_| Message::AccountSwitched(main.clone())))
+    }
+
     fn deliver_dm(&mut self, id: EventId, out: Outgoing) -> Task<Message> {
         self.dm_outbox.entry(id).or_insert((out.clone(), 1));
-        Task::perform(net::deliver_dm(out, self.dm_relays()), move |(out, report, r)| Message::DmDelivered(id, Box::new(out), Box::new(report), r))
+        Task::perform(net::deliver_dm(self.mailbox(), out, self.dm_relays()), move |(out, report, r)| Message::DmDelivered(id, Box::new(out), Box::new(report), r))
     }
 
     fn set_dm_state(&mut self, id: EventId, state: DmState) {
@@ -1877,8 +1941,8 @@ impl App {
         }
     }
 
-    /// Where my DMs are read: inbox, read relays, bootstrap.
-    fn dm_relays(&self) -> Vec<String> {
+    /// Where the main account's DMs are read (calls go there too).
+    fn main_dm_relays(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for r in self.inbox.iter().chain(self.read_relays.iter()).cloned().chain(net::bootstrap()) {
             if !out.contains(&r) {
@@ -1888,17 +1952,29 @@ impl App {
         out
     }
 
+    /// Where the DMs of this mailbox are read: inbox, read relays, bootstrap.
+    fn dm_relays(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let (inbox, read) = self.mail_relays();
+        for r in inbox.iter().chain(read.iter()).cloned().chain(net::bootstrap()) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
     /// A "stopped typing" signal, so the partner's indicator is gone at once.
     fn typing_idle(&self, peer: PublicKey) -> Task<Message> {
-        if self.can_sign() && self.dm_last_typing.is_some_and(|(p, on, _)| p == peer && on) {
+        if self.mail_can_sign() && self.dm_last_typing.is_some_and(|(p, on, _)| p == peer && on) {
             let relays = self.dm_relays();
-            return Task::perform(net::send_typing(peer, false, relays), |r| Message::DmTypingSent(r));
+            return Task::perform(net::send_typing(self.mailbox(), peer, false, relays), |r| Message::DmTypingSent(r));
         }
         Task::none()
     }
 
     fn dm_unread(&self, peer: &PublicKey) -> usize {
-        if self.section == Section::Direct && self.dm_peer.as_ref() == Some(peer) {
+        if self.section == Section::Direct && self.mailbox_visible() && self.dm_peer.as_ref() == Some(peer) {
             return 0;
         }
         if self.muted.contains(peer) {
@@ -1909,7 +1985,7 @@ impl App {
     }
 
     fn dm_unread_total(&self) -> usize {
-        self.dms.keys().map(|p| self.dm_unread(p)).sum()
+        self.mailbox_unread(None) + self.mail.extras.iter().map(|(p, _)| self.mailbox_unread(Some(*p))).sum::<usize>()
     }
 
     /// Marks the open conversation as read when leaving it.
@@ -2132,9 +2208,30 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let (cause, started) = (resources::Cause::of(&message), std::time::Instant::now());
+        let (target, message) = mailbox::target(message);
+        let (was_in, was_shown) = (self.mailbox(), self.mail.shown);
+        if let Some(who) = target {
+            if !mailbox::known(self, who) {
+                return Task::none();
+            }
+            self.swap_mailbox(who);
+        }
         let before = self.scene();
         let task = self.update_inner(message);
         let after = self.scene();
+        // What this starts belongs to the mailbox it was started in.
+        let task = if self.mail.extras.is_empty() {
+            task
+        } else {
+            let who = self.mailbox();
+            task.map(move |m| if mailbox::is_answer(&m) { Message::For(who, Box::new(m)) } else { m })
+        };
+        if target.is_some() {
+            // Back to where we were: an update can be called from within one.
+            self.swap_mailbox(if self.mail.shown == was_shown { was_in } else { self.mail.shown });
+        }
+        resources::note_update(cause, started.elapsed());
         if before != after {
             let now = Some(std::time::Instant::now());
             if before.0 != after.0 {
@@ -2192,6 +2289,9 @@ impl App {
                             ..Default::default()
                         };
                         self.accounts.upsert(saved);
+                        if let Some(back) = self.added_for_mail(session.pubkey) {
+                            return back;
+                        }
                         store::save_accounts(&self.accounts);
                         self.adding_account = false;
                         self.login_input.clear();
@@ -2238,6 +2338,9 @@ impl App {
                         // A signer login saved by an older version has no key yet: drop that entry.
                         self.accounts.list.retain(|a| !(a.pubkey.is_none() && a.bunker.is_some()));
                         self.accounts.upsert(saved);
+                        if let Some(back) = self.added_for_mail(session.pubkey) {
+                            return back;
+                        }
                         store::save_accounts(&self.accounts);
                         self.adding_account = false;
                         self.saved_remote = None;
@@ -2285,7 +2388,14 @@ impl App {
                 self.adding_account = true;
                 return Task::future(net::reset()).discard();
             }
+            Message::AddMailAccount => {
+                let main = self.me().map(|p| p.to_hex());
+                let task = self.update(Message::AddAccount);
+                self.mail.adding_for = main;
+                return task;
+            }
             Message::CancelAddAccount => {
+                self.mail.adding_for = None;
                 self.adding_account = false;
                 self.login_input.clear();
                 self.login_error = None;
@@ -2304,9 +2414,11 @@ impl App {
                 }
                 self.confirm_remove = None;
                 let active = self.accounts.active.clone();
+                let mail = self.set_mail_account(pubkey.clone(), false);
                 self.accounts.remove(&pubkey);
                 self.accounts.active = active;
                 store::save_accounts(&self.accounts);
+                return mail;
             }
             Message::AccountLoaded(owner, data) => {
                 if self.me() != Some(owner) {
@@ -2410,7 +2522,7 @@ impl App {
                 self.call.devices = calls::devices();
                 if let (true, Some(me)) = (self.can_sign(), self.me()) {
                     self.dm_loading = true;
-                    tasks.push(Task::perform(net::watch_dms(self.dm_relays(), me), Message::DmWatched));
+                    tasks.push(Task::perform(net::watch_dms(self.mailbox(), self.dm_relays(), me), Message::DmWatched));
                 }
                 // My reactions to notes (and their deletions): shown as mine, can be taken back.
                 if let Some(me) = self.me() {
@@ -2817,12 +2929,7 @@ impl App {
                 }
             }
             Message::ProfilesTick => {
-                if self.routes_dirty
-                    && let Some(me) = self.me()
-                {
-                    self.routes_dirty = false;
-                    dm_route::save(&me, &self.routes);
-                }
+                self.save_routes();
                 // A partner's typing indicator is only a hint: it fades of itself.
                 if let Some((_, until)) = self.dm_peer_typing
                     && std::time::Instant::now() >= until
@@ -3011,14 +3118,26 @@ impl App {
                 self.settings.feed_videos_still = !on;
                 store::save_settings(&self.settings);
             }
+            Message::SetYouTube(on) => {
+                self.settings.youtube_plain = !on;
+                store::save_settings(&self.settings);
+                let seen = self.feed_videos.clone();
+                return Task::batch(seen.iter().map(|url| self.want_youtube(url)));
+            }
+            Message::YouTubeTitle(id, title) => {
+                self.youtube.insert(id, title);
+            }
             Message::VideoSeen(url, on) => {
                 self.feed_videos.retain(|u| *u != url);
                 if on {
-                    self.feed_videos.push(url);
+                    self.feed_videos.push(url.clone());
                 }
                 // Old entries of other lists (see inline_wanted) need no keeping.
                 if self.feed_videos.len() > 40 {
                     self.feed_videos.drain(..self.feed_videos.len() - 40);
+                }
+                if on {
+                    return self.want_youtube(&url);
                 }
             }
             Message::InlineTick => {
@@ -3407,7 +3526,22 @@ impl App {
                 self.section = Section::Direct;
                 self.picker = None;
             }
+            Message::OpenDmIn(who, peer) => {
+                self.show_mailbox(who);
+                self.section = Section::Direct;
+                return self.update(Message::OpenDm(peer));
+            }
+            Message::Resources(m) => return self.update_resources(m),
+            Message::Mailbox(who) => self.show_mailbox(who),
+            Message::MailAccount(pubkey, on) => return self.set_mail_account(pubkey, on),
+            Message::MailOpened(who, res) => return self.on_mail_opened(who, res),
+            // Unpacked in `mailbox::target`.
+            Message::For(..) => {}
             Message::OpenDm(peer) => {
+                // From a profile or the search: as the main account.
+                if mailbox::from_elsewhere(self) {
+                    self.show_mailbox(None);
+                }
                 self.leave_dm();
                 self.section = Section::Direct;
                 self.dm_peer = Some(peer);
@@ -3450,7 +3584,7 @@ impl App {
                 }
                 if let Some(target) = dm.react_to {
                     if self.dm_seen.insert(dm.id) {
-                        let author = if dm.from_me { self.me().unwrap_or(dm.peer) } else { dm.peer };
+                        let author = if dm.from_me { self.mail_me().unwrap_or(dm.peer) } else { dm.peer };
                         for (_, url) in &dm.emoji {
                             self.want_image(Fit::Emoji, url);
                         }
@@ -3471,9 +3605,15 @@ impl App {
                     }
                     return Task::none();
                 }
+                // For the console: which account, never who wrote or what.
+                if console::enabled(console::Level::Debug)
+                    && let Some(me) = self.mail_me()
+                {
+                    console::debug("dm", format!("{}: message {}", self.account_name(&me), if dm.from_me { "sent" } else { "received" }));
+                }
                 self.want(dm.peer);
                 self.want_pictures(&dm.text);
-                let open_here = self.window_focused && self.section == Section::Direct && self.dm_peer == Some(dm.peer);
+                let open_here = self.window_focused && self.mailbox_visible() && self.section == Section::Direct && self.dm_peer == Some(dm.peer);
                 if !dm.from_me && dm.at.as_secs() >= self.dm_since {
                     self.push_notif(ui::Notif {
                         id: dm.id,
@@ -3483,10 +3623,14 @@ impl App {
                         group: None,
                         text: dm.text.clone(),
                         target: None,
+                        mailbox: self.mailbox(),
                     });
                 }
                 if !dm.from_me && dm.at.as_secs() + 30 >= self.started_at && !open_here && !self.muted.contains(&dm.peer) {
-                    let title = format!("✉ {}", self.name(&dm.peer));
+                    let title = match self.mailbox() {
+                        None => format!("✉ {}", self.name(&dm.peer)),
+                        Some(who) => format!("✉ {} → {}", self.name(&dm.peer), self.account_name(&who)),
+                    };
                     self.queue_notification(title, &dm.text);
                 }
                 for (_, url) in &dm.emoji {
@@ -3564,7 +3708,7 @@ impl App {
                 self.attaching = false;
                 self.notice = None;
                 match res {
-                    Ok((content, tags, file)) => match net::build_dm(peer, DmDraft::File { content, tags, file: file.clone() }) {
+                    Ok((content, tags, file)) => match net::build_dm(self.mailbox(), peer, DmDraft::File { content, tags, file: file.clone() }) {
                         Ok((dm, out)) => {
                             self.dm_error = None;
                             let id = dm.id;
@@ -3622,7 +3766,7 @@ impl App {
                 self.dm_composer.perform(a);
                 // The partner's typing indicator (ephemeral kind 10003 in a gift
                 // wrap): at most one signal every 3 s while typing.
-                if edit && self.can_sign() {
+                if edit && self.mail_can_sign() {
                     let Some(peer) = self.dm_peer else { return Task::none(); };
                     let on = !self.dm_composer.is_empty();
                     let last = self.dm_last_typing.as_ref();
@@ -3632,7 +3776,7 @@ impl App {
                     if want_ping || want_idle {
                         let relays = self.dm_relays();
                         self.dm_last_typing = Some((peer, on, std::time::Instant::now()));
-                        return Task::perform(net::send_typing(peer, on, relays), |r| Message::DmTypingSent(r));
+                        return Task::perform(net::send_typing(self.mailbox(), peer, on, relays), |r| Message::DmTypingSent(r));
                     }
                 }
             }
@@ -3644,12 +3788,12 @@ impl App {
             Message::SendDm => {
                 let text = self.dm_composer.trim().to_string();
                 let Some(peer) = self.dm_peer else { return Task::none() };
-                if text.is_empty() || !self.can_sign() {
+                if text.is_empty() || !self.mail_can_sign() {
                     return Task::none();
                 }
                 let emoji = compose::used_emoji(&text, self.known_emoji().into_iter());
                 let reply_to = self.dm_reply.take();
-                match net::build_dm(peer, DmDraft::Text { text, emoji, reply_to }) {
+                match net::build_dm(self.mailbox(), peer, DmDraft::Text { text, emoji, reply_to }) {
                     Ok((dm, out)) => {
                         // Shown at once, sent in the background, retried if no relay takes it.
                         self.dm_error = None;
@@ -3694,11 +3838,11 @@ impl App {
                     // Up to three more tries by itself (after 5, 20 and 45 s), then a button.
                     Err(e) if tries < 4 => {
                         if let Some((out, _)) = self.dm_outbox.get(&id).cloned() {
-                            let relays = self.dm_relays();
+                            let (who, relays) = (self.mailbox(), self.dm_relays());
                             let wait = Duration::from_secs(5 * u64::from(tries * tries));
                             let again = async move {
                                 tokio::time::sleep(wait).await;
-                                net::deliver_dm(out, relays).await
+                                net::deliver_dm(who, out, relays).await
                             };
                             self.set_dm_state(id, DmState::Failed(format!("{e} · {}", tr("trying again …", "neuer Versuch …"))));
                             if let Some(entry) = self.dm_outbox.get_mut(&id) {
@@ -3720,11 +3864,11 @@ impl App {
             }
             Message::DmReact(target, glyph, url) => {
                 let Some(peer) = self.dm_peer else { return Task::none() };
-                let Some(me) = self.me() else { return Task::none() };
+                let Some(me) = self.mail_me() else { return Task::none() };
                 if self.dm_reactions.get(&target).is_some_and(|l| l.iter().any(|(w, g, _)| *w == me && *g == glyph)) {
                     return Task::none();
                 }
-                match net::build_dm(peer, DmDraft::Reaction { target, glyph, emoji_url: url }) {
+                match net::build_dm(self.mailbox(), peer, DmDraft::Reaction { target, glyph, emoji_url: url }) {
                     Ok((dm, out)) => {
                         let id = dm.id;
                         let task = self.deliver_dm(id, out);
@@ -3759,22 +3903,22 @@ impl App {
                 }
             }
             Message::SetupInbox => {
-                let mut relays: Vec<String> = self.read_relays.iter().take(3).cloned().collect();
+                let mut relays: Vec<String> = self.mail_relays().1.iter().take(3).cloned().collect();
                 if relays.is_empty() {
                     relays = net::bootstrap().into_iter().take(2).collect();
                 }
-                return Task::perform(net::setup_inbox(relays), Message::InboxSaved);
+                return Task::perform(net::setup_inbox(self.mailbox(), relays), Message::InboxSaved);
             }
             Message::InboxSaved(res) => match res {
                 Ok(event) => {
-                    self.inbox = event.tags.iter().map(|t| t.as_slice()).filter(|t| t.first().is_some_and(|n| n == "relay")).filter_map(|t| t.get(1).cloned()).collect();
+                    self.set_mail_inbox(event.tags.iter().map(|t| t.as_slice()).filter(|t| t.first().is_some_and(|n| n == "relay")).filter_map(|t| t.get(1).cloned()).collect());
                     self.notice = Some(tr("DM inbox set up.", "DM-Postfach eingerichtet.").into());
                     // Listen on the new inbox too.
-                    if let Some(me) = self.me() {
+                    if let Some(me) = self.mail_me() {
                         let old = self.dm_sub.take();
-                        let watch = Task::perform(net::watch_dms(self.dm_relays(), me), Message::DmWatched);
+                        let watch = Task::perform(net::watch_dms(self.mailbox(), self.dm_relays(), me), Message::DmWatched);
                         return match old {
-                            Some(id) => Task::batch([Task::future(net::unwatch_dms(id)).discard(), watch]),
+                            Some(id) => Task::batch([Task::future(net::unwatch_dms(self.mailbox(), id)).discard(), watch]),
                             None => watch,
                         };
                     }
@@ -4253,8 +4397,14 @@ impl App {
             Message::HideTranslation(id) => {
                 self.translations.remove(&id);
             }
+            Message::SetAccent(accent) => {
+                self.settings.accent = accent.map(str::to_string);
+                style::set_look(style::chosen().id, accent);
+                self.apply_reading();
+                store::save_settings(&self.settings);
+            }
             Message::SetTheme(id) => {
-                style::set_look(id);
+                style::set_look(id, self.settings.accent.as_deref());
                 // Choosing a theme means seeing it: a reading background ends.
                 if self.settings.reader.mode != "red" {
                     self.settings.reader.mode = "app".into();
@@ -4417,18 +4567,20 @@ impl App {
             _ => {}
         }
         match event {
+            // Unpacked in `mailbox::target` before it gets here.
+            NetEvent::Mail(..) => {}
             NetEvent::Seen { relay, id } => self.envelope_seen(id, relay),
             NetEvent::Event { event, .. } if event.kind.as_u16() == calls::SIGNAL_KIND => {
-                if self.can_sign() && self.dm_wraps.insert(event.id) && Some(event.pubkey) != self.me() {
+                if self.mailbox().is_none() && self.can_sign() && self.dm_wraps.insert(event.id) && Some(event.pubkey) != self.me() {
                     return Task::perform(net::open_call_signal(*event), |r| Message::Call(call_ui::CallMsg::SignalIn(r)));
                 }
             }
             NetEvent::Event { sub, event, .. } if self.ui.notif_sub.as_ref() == Some(&sub) => self.on_notif_event(*event),
             NetEvent::Event { sub, event, .. } if self.on_media_event(&sub, &event) => {}
             NetEvent::Event { event, .. } if net::is_dm_kind(event.kind) => {
-                if self.can_sign() && self.dm_wraps.insert(event.id) {
+                if self.mail_can_sign() && self.dm_wraps.insert(event.id) {
                     // Decrypting takes a moment: off the UI thread.
-                    return Task::perform(net::open_dm(*event), Message::DmOpened);
+                    return Task::perform(net::open_dm(self.mailbox(), *event), Message::DmOpened);
                 }
             }
             NetEvent::Event { sub, event, .. } if self.feed_of(&sub).is_some() => {
@@ -4615,7 +4767,7 @@ impl App {
                             from: event.pubkey,
                             group: Some(key.clone()),
                             text: groups::chat_text(&event),
-                            target: groups::reply_target(&event),
+                            target: groups::reply_target(&event), mailbox: None,
                         });
                     }
                     let wanted = match level {
@@ -4663,7 +4815,7 @@ impl App {
                             from: event.pubkey,
                             group: Some(key),
                             text: String::new(),
-                            target: Some(target),
+                            target: Some(target), mailbox: None,
                         });
                     }
                 }
@@ -4686,7 +4838,10 @@ impl App {
     fn view(&self) -> Element<'_, Message> {
         static PROFILE: OnceLock<bool> = OnceLock::new();
         if !*PROFILE.get_or_init(|| std::env::var("FUJIN_PROFILE").is_ok()) {
-            return self.view_inner();
+            let t = std::time::Instant::now();
+            let out = self.view_inner();
+            resources::note_view(t.elapsed());
+            return out;
         }
         static STATS: std::sync::Mutex<(u32, u128)> = std::sync::Mutex::new((0, 0));
         let t = std::time::Instant::now();
@@ -4717,7 +4872,7 @@ impl App {
             }
         })
         .into();
-        let page = cursor::track(iced::widget::stack![self.view_page(), float]);
+        let page = cursor::track(iced::widget::stack![row![container(self.view_page()).width(Length::Fill).height(Length::Fill), self.view_resources()], float]);
         let label = match (&self.toast, self.zoom_toast) {
             (_, Some(_)) => Some(format!("{} %", (self.zoom() * 100.0).round())),
             (Some((t, _)), None) => Some(t.clone()),
@@ -5138,7 +5293,7 @@ impl App {
     }
 
     fn view_login(&self) -> Element<'_, Message> {
-        let mark = svg(svg::Handle::from_memory(MARK_SVG)).width(96).height(96);
+        let mark = svg(style::mark()).width(96).height(96);
         if let Some((login, qr)) = &self.pairing {
             return self.view_pairing(login, qr);
         }
@@ -5196,6 +5351,11 @@ impl App {
             col = col.push(text(tr("Waiting for the signer app …", "Warte auf die Signer-App …")).color(style::lilac()));
         } else if self.saved_remote.is_some() {
             col = col.push(button(text(tr("Connect to the signer app again", "Erneut mit der Signer-App verbinden"))).padding([8, 16]).style(style::pill).on_press(Message::ReconnectSigner));
+        }
+        if self.mail.adding_for.is_some() {
+            col = col.push(space().height(6)).push(
+                text(tr("This account is only for private messages, next to your main account.", "Dieses Konto ist nur für private Nachrichten, zusätzlich zu deinem Hauptkonto.")).size(13).color(style::lilac()),
+            );
         }
         if self.adding_account {
             col = col.push(space().height(6)).push(
@@ -5342,7 +5502,7 @@ impl App {
         let Some(group) = &self.group else {
             return container(
                 column![
-                    svg(svg::Handle::from_memory(MARK_SVG)).width(120).height(120),
+                    svg(style::mark()).width(120).height(120),
                     text(tr("Pick a group on the left.", "Wähle links eine Gruppe.")).color(style::muted()),
                 ]
                 .spacing(14)
@@ -6738,10 +6898,10 @@ impl App {
 
     fn video_card<'a>(&'a self, note: &Event, url: String) -> Element<'a, Message> {
         let card = self.video_card_inner(note, url.clone());
-        if !player::AVAILABLE {
+        if !player::AVAILABLE && feed::youtube_id(&url).is_none() {
             return card;
         }
-        // Tells when the card comes into view and leaves it (feed autoplay).
+        // Tells when the card comes into view and leaves it (feed autoplay, YouTube previews).
         iced::widget::sensor(card).on_show({
             let url = url.clone();
             move |_| Message::VideoSeen(url.clone(), true)
@@ -6765,6 +6925,9 @@ impl App {
                 iced::widget::tooltip::Position::Top,
             )
             .into();
+        }
+        if let Some(id) = feed::youtube_id(&url).filter(|_| !self.settings.youtube_plain) {
+            return self.youtube_card(id.to_string(), url);
         }
         let name = url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
         let preview: Element<'a, Message> = match feed::video_preview(note, &url).and_then(|u| self.picture(Fit::Inline, &u).cloned()) {
@@ -6796,6 +6959,35 @@ impl App {
             iced::widget::tooltip::Position::Top,
         )
         .into()
+    }
+
+    /// A YouTube link with picture, title and channel; a click opens the browser.
+    /// The size is fixed, so nothing jumps when the picture arrives.
+    fn youtube_card<'a>(&'a self, id: String, url: String) -> Element<'a, Message> {
+        const W: f32 = 360.0;
+        const H: f32 = 202.0;
+        let face: Element<'a, Message> = match self.picture(Fit::Inline, &feed::youtube_picture(&id)) {
+            Some(handle) => image(handle.clone()).content_fit(iced::ContentFit::Cover).width(W).height(H).into(),
+            None => space().width(W).height(H).into(),
+        };
+        let play = container(text("▶").size(24).color(iced::Color::WHITE))
+            .padding([8, 18])
+            .style(|_: &Theme| style::chip_solid(iced::Color { a: 0.6, ..iced::Color::BLACK }));
+        let (title, channel) = self.youtube.get(&id).and_then(|t| t.as_ref()).map_or(("YouTube", ""), |(t, c)| (t.as_str(), c.as_str()));
+        let opens = tr("opens in the browser", "öffnet im Browser");
+        let line = if channel.is_empty() { format!("YouTube · {opens}") } else { format!("YouTube · {channel} · {opens}") };
+        let card = column![
+            iced::widget::stack![face, container(play).center(Length::Fill)].width(W).height(H),
+            container(
+                column![
+                    clip1(text(title.to_string()).font(style::MANROPE_BOLD).size(14).wrapping(text::Wrapping::None)),
+                    clip1(text(line).size(12).color(style::muted()).wrapping(text::Wrapping::None)),
+                ]
+                .spacing(2)
+            )
+            .padding([8, 12]),
+        ];
+        mouse_area(container(card).width(W).clip(true).style(style::card)).on_press(Message::OpenVideo(url)).interaction(iced::mouse::Interaction::Pointer).into()
     }
 
     /// The open thread on the right.
@@ -6886,7 +7078,7 @@ impl App {
         if self.settings.side_hidden {
             let mut peers: Vec<(&PublicKey, &Vec<Dm>)> = self.dms.iter().filter(|(p, _)| !self.muted.contains(p)).collect();
             peers.sort_by_key(|(_, l)| std::cmp::Reverse(l.last().map(|m| m.at).unwrap_or(Timestamp::from(0))));
-            let mut slim = Column::new();
+            let mut slim = Column::new().push(self.view_mailboxes(true));
             for (peer, _) in peers.into_iter().take(300) {
                 let face = container(self.avatar(peer, 32)).center(Length::Fill);
                 slim = slim.push(ui::slim_entry(face.into(), self.name(peer), self.dm_peer.as_ref() == Some(peer), self.dm_unread(peer), Message::OpenDm(*peer)));
@@ -6895,7 +7087,12 @@ impl App {
         }
         let mut col = Column::new().spacing(2).padding([12, 10]);
         col = col.push(row![text(tr("Direct messages", "Direktnachrichten")).font(style::MANROPE_BOLD).size(16).width(Length::Fill), self.side_toggle()].align_y(Alignment::Center)).push(space().height(6));
-        if !self.can_sign() {
+        if let Some(boxes) = self.view_mailboxes(false) {
+            col = col.push(boxes).push(space().height(8));
+        }
+        if self.mailbox().is_some() && !self.mail_can_sign() {
+            col = col.push(text(tr("This account is not signed in yet.", "Dieses Konto ist noch nicht angemeldet.")).size(13).color(style::muted()));
+        } else if !self.mail_can_sign() {
             col = col.push(text(tr("Direct messages need your nsec: they are encrypted for your key.", "Direktnachrichten brauchen deinen nsec: sie sind für deinen Schlüssel verschlüsselt.")).size(13).color(style::muted()));
         } else {
             col = col.push(
@@ -6905,7 +7102,7 @@ impl App {
                     .padding(8)
                     .style(style::input),
             );
-            if self.account_loaded && self.inbox.is_empty() {
+            if (self.account_loaded || self.mailbox().is_some()) && self.mail_relays().0.is_empty() {
                 col = col.push(space().height(6)).push(
                     container(
                         column![
@@ -7198,7 +7395,7 @@ impl App {
         let Some(peer) = self.dm_peer else {
             return container(
                 column![
-                    svg(svg::Handle::from_memory(MARK_SVG)).width(120).height(120),
+                    svg(style::mark()).width(120).height(120),
                     text(tr("Pick a conversation, or start one with an npub.", "Wähle eine Unterhaltung oder beginne eine mit einem npub.")).color(style::muted()),
                 ]
                 .spacing(14)
@@ -7212,6 +7409,12 @@ impl App {
             mouse_area(text(self.name(&peer)).font(style::MANROPE_BOLD).size(17)).on_press(Message::OpenUser(peer)).interaction(iced::mouse::Interaction::Pointer),
             text(format!("{} · {}", short_npub(&peer), tr("end-to-end encrypted (NIP-17)", "Ende-zu-Ende verschlüsselt (NIP-17)"))).size(12).color(style::muted()),
         ];
+        // Which of my accounts is talking here.
+        if !self.mail.extras.is_empty()
+            && let Some(me) = self.mail_me()
+        {
+            ident = ident.push(text(format!("{} {}", tr("You write as", "Du schreibst als"), self.account_name(&me))).size(12).color(style::lilac()));
+        }
         if self.dm_peer_typing.is_some_and(|(p, until)| p == peer && std::time::Instant::now() < until) {
             ident = ident.push(text(format!("{} {}", self.name(&peer), tr("is typing…", "tippt …"))).size(12).color(style::lilac()));
         }
@@ -7221,8 +7424,9 @@ impl App {
                 ident.width(Length::Fill),
             ]
             // Before the phone, which then stays where it was clicked.
-            .push(self.share_button().filter(|_| self.call.target.as_ref().is_some_and(|t| matches!(t, call_ui::CallTarget::Direct { peer: p, .. } if *p == peer))))
-            .push(self.dm_call_button(peer))
+            .push(self.share_button().filter(|_| self.mailbox().is_none() && self.call.target.as_ref().is_some_and(|t| matches!(t, call_ui::CallTarget::Direct { peer: p, .. } if *p == peer))))
+            // Calls are the main account's.
+            .push(self.mailbox().is_none().then(|| self.dm_call_button(peer)))
             .spacing(12)
             .align_y(Alignment::Center),
         )
@@ -7235,14 +7439,14 @@ impl App {
         if list.is_empty() {
             col = col.push(text(tr("No messages yet. Say hello!", "Noch keine Nachrichten. Sag hallo!")).color(style::muted()));
         }
-        let me = self.me();
+        let me = self.mail_me();
         let mut prev: Option<&Dm> = None;
         for m in list {
             let grouped = prev.is_some_and(|p| p.from_me == m.from_me && m.at.as_secs().saturating_sub(p.at.as_secs()) < 300) && m.reply_to.is_none();
             let author = if m.from_me { me.unwrap_or(peer) } else { peer };
             let hovered = self.hovered == Some(m.id);
             let mut tools = row![].spacing(2).align_y(Alignment::Center);
-            if self.can_sign() && !m.legacy {
+            if self.mail_can_sign() && !m.legacy {
                 tools = tools
                     .push(button(icons::line(Line::Heart, 14.0)).padding([0, 6]).style(style::ghost).on_press(Message::DmReact(m.id, "💜".into(), None)))
                     .push(button(text("+😊").size(12)).padding([0, 6]).style(style::ghost).on_press(Message::OpenPicker(Picker::DmReact(m.id))))
@@ -7265,7 +7469,7 @@ impl App {
                     head = head.push(tools);
                 }
                 body = body.push(head);
-            } else if hovered && self.can_sign() && !m.legacy {
+            } else if hovered && self.mail_can_sign() && !m.legacy {
                 // On the right: on the left it would cover the route line.
                 floating = Some(container(container(tools).padding(2).style(style::card)).width(Length::Fill).align_x(Alignment::End).into());
             }
@@ -7316,7 +7520,7 @@ impl App {
                         button(face)
                             .padding([2, 8])
                             .style(style::row(mine))
-                            .on_press_maybe((!mine && self.can_sign()).then(|| Message::DmReact(m.id, glyph.to_string(), url.map(str::to_string)))),
+                            .on_press_maybe((!mine && self.mail_can_sign()).then(|| Message::DmReact(m.id, glyph.to_string(), url.map(str::to_string)))),
                     );
                 }
                 body = body.push(chips);
@@ -7358,7 +7562,7 @@ impl App {
             Some(p) => self.view_picker(p),
             None => none(),
         };
-        let input = draft::editor(&self.dm_composer, "dm_composer", format!("{} {}", tr("Message to", "Nachricht an"), self.name(&peer)), self.can_sign().then_some(Message::DmComposer as fn(_) -> _), Message::SendDm, 12);
+        let input = draft::editor(&self.dm_composer, "dm_composer", format!("{} {}", tr("Message to", "Nachricht an"), self.name(&peer)), self.mail_can_sign().then_some(Message::DmComposer as fn(_) -> _), Message::SendDm, 12);
         let open = matches!(self.picker, Some(Picker::Composer));
         let emoji_button = button(icons::line(Line::Reactions, 21.0))
             .padding([8, 10])
@@ -7666,12 +7870,14 @@ impl App {
         col = col.push(container(self.reading_options()).max_width(420).padding(14).style(style::soft_box));
         col = col.push(settings_heading(tr("Theme", "Thema")));
         let mut grid = Row::new().spacing(10);
+        let own = self.settings.accent.as_deref().and_then(style::hex);
         for l in style::LOOKS.iter() {
             let r = 4.0 * l.round;
+            let accent = own.unwrap_or(l.accent);
             let mock = container(
                 row![
                     container(column![
-                        container(space().width(14).height(14)).style(style::swatch(l.accent, 7.0)),
+                        container(space().width(14).height(14)).style(style::swatch(accent, 7.0)),
                         container(space().width(14).height(14)).style(style::swatch(l.card, 7.0)),
                         container(space().width(14).height(14)).style(style::swatch(l.card, 7.0)),
                     ].spacing(5))
@@ -7689,7 +7895,7 @@ impl App {
                     .style(style::swatch(l.panel, r)),
                     column![
                         container(space().width(Length::Fill).height(18)).style(style::swatch(l.card, r * 2.0)),
-                        container(space().width(60).height(18)).style(style::swatch(l.accent, r * 2.0)),
+                        container(space().width(60).height(18)).style(style::swatch(accent, r * 2.0)),
                         space().height(Length::Fill),
                         container(space().width(Length::Fill).height(12)).style(style::swatch(l.card, r * 2.0)),
                     ]
@@ -7716,6 +7922,26 @@ impl App {
         }
         col = col.push(grid.wrap().vertical_spacing(10));
 
+        // The accent: the theme's own, or one colour for all themes (as on the phone).
+        col = col.push(space().height(6)).push(settings_heading(tr("Accent color", "Akzentfarbe")));
+        let base = style::LOOKS.iter().find(|l| l.id == current).map_or(style::look().accent, |l| l.accent);
+        let circle = |fill: iced::Color, on: bool, face: &'static str, code: Option<&'static str>| {
+            button(container(text(face).size(15).font(style::MANROPE_BOLD).color(style::readable_on(fill))).center(Length::Fill))
+                .width(38)
+                .height(38)
+                .padding(0)
+                .style(style::accent_dot(fill, on))
+                .on_press(Message::SetAccent(code))
+        };
+        let mut dots = row![crate::ui::tip_below(circle(base, own.is_none(), "A", None).into(), tr("Theme default", "Standard des Themas").to_string())].spacing(8);
+        for code in style::ACCENTS {
+            let c = style::hex(code).unwrap_or(base);
+            let on = own == Some(c);
+            dots = dots.push(circle(c, on, if on { "✓" } else { "" }, Some(code)));
+        }
+        col = col.push(dots.wrap().vertical_spacing(8));
+        col = col.push(settings_hint(tr("A = goes with the theme. A color of your own stays when you change the theme.", "A = passt zum Thema. Eine eigene Farbe bleibt auch beim Wechsel des Themas.")));
+
         col = col.push(space().height(6)).push(settings_heading(tr("Size", "Größe")));
         let zoom = self.zoom();
         col = col.push(
@@ -7737,6 +7963,12 @@ impl App {
             iced::widget::toggler(!self.settings.animations_off)
                 .label(tr("Animations (dialogs pop in, pages glide)", "Animationen (Dialoge springen auf, Seiten gleiten)"))
                 .on_toggle(|_| Message::ToggleAnimations),
+        );
+        col = col.push(space().height(6)).push(settings_heading(tr("Resources", "Ressourcen")));
+        col = col.push(
+            iced::widget::toggler(self.settings.resource_tile)
+                .label(tr("Resource tile: shows what the app uses, with switches", "Ressourcen-Kachel: zeigt, was die App verbraucht, mit Schaltern"))
+                .on_toggle(|on| Message::Resources(resources::ResourceMsg::Show(on))),
         );
         col = col.push(space().height(6)).push(settings_heading(tr("Writing", "Schreiben")));
         col = col.push(
@@ -7940,6 +8172,12 @@ impl App {
                 .on_toggle_maybe(player::AVAILABLE.then_some(Message::SetFeedVideos))
                 .size(16)
                 .text_size(13),
+            iced::widget::checkbox(!self.settings.youtube_plain)
+                .label(tr("Show picture and title of YouTube links", "Bild und Titel von YouTube-Links anzeigen"))
+                .on_toggle(Message::SetYouTube)
+                .size(16)
+                .text_size(13),
+            settings_hint(tr("Both come from Google, which then sees your IP address. Off: a plain link, nothing is asked of Google until you open it.", "Beides kommt von Google, das dabei deine IP-Adresse sieht. Aus: nur ein Link, bei Google wird nichts angefragt, bis du ihn öffnest.")),
             space().height(6),
             settings_heading(tr("Picture server (Blossom)", "Bild-Server (Blossom)")),
             settings_hint(tr("Uploads (pictures, GIFs, profile pictures) go here.", "Hochgeladene Bilder, GIFs und Profilbilder landen hier.")),
@@ -8002,13 +8240,27 @@ impl App {
             let active = me.as_deref() == Some(key.as_str());
             let mut r = row![self.account_button(a, key.clone(), active)].spacing(6).align_y(Alignment::Center);
             if !active {
+                if a.can_decrypt() {
+                    let id = key.clone();
+                    r = r.push(iced::widget::checkbox(a.mail).label(tr("Messages", "Nachrichten")).size(16).text_size(12).on_toggle(move |on| Message::MailAccount(id.clone(), on)));
+                }
                 let asking = self.confirm_remove.as_deref() == Some(key.as_str());
                 let label = if asking { tr("Remove? (click again)", "Entfernen? (nochmal klicken)") } else { "✕" };
                 r = r.push(button(text(label).size(13).color(if asking { style::danger() } else { style::muted() })).padding([6, 10]).style(style::ghost).on_press(Message::RemoveAccount(key)));
             }
             col = col.push(r);
         }
-        col = col.push(button(icons::labelled(tr("+ Add account", "+ Konto hinzufügen"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::AddAccount));
+        col = col.push(
+            row![
+                button(icons::labelled(tr("+ Add account", "+ Konto hinzufügen"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::AddAccount),
+                button(icons::labelled(tr("+ Account for messages only", "+ Konto nur für Nachrichten"), 13.0)).padding([6, 12]).style(style::ghost).on_press(Message::AddMailAccount),
+            ]
+            .wrap(),
+        );
+        col = col.push(settings_hint(tr(
+            "Messages on: this account's private messages arrive too, and you choose the mailbox under Direct messages. Feed, groups and calls stay with the main account. Each account has its own connections, but the relays still see the same IP address.",
+            "Nachrichten an: die privaten Nachrichten dieses Kontos kommen zusätzlich an, das Postfach wählst du bei den Direktnachrichten. Feed, Gruppen und Anrufe bleiben beim Hauptkonto. Jedes Konto hat eigene Verbindungen, die Relays sehen aber dieselbe IP-Adresse.",
+        )));
         col.into()
     }
 

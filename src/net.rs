@@ -221,6 +221,9 @@ struct Net {
     dm: Client,
     /// The account's signer and public key; None = read-only (npub).
     keys: Arc<RwLock<Option<(Signer, PublicKey)>>>,
+    /// Extra accounts for messages only, and the channel their events come over.
+    mail: RwLock<std::collections::HashMap<PublicKey, MailAccount>>,
+    mail_events: tokio::sync::broadcast::Sender<NetEvent>,
 }
 
 /// The logged-in signer, or why there is none.
@@ -241,7 +244,7 @@ fn net() -> &'static Net {
         let keys = Arc::new(RwLock::new(None));
         let groups = builder().authenticator(SharedAuth(keys.clone())).build();
         let dm = builder().authenticator(SharedAuth(keys.clone())).build();
-        Net { general: builder().build(), groups, dm, keys }
+        Net { general: builder().build(), groups, dm, keys, mail: Default::default(), mail_events: tokio::sync::broadcast::channel(8192).0 }
     })
 }
 
@@ -276,12 +279,12 @@ pub enum NetEvent {
     /// A private envelope (gift wrap or NIP-04) came from this relay; also
     /// the copies the pool drops as duplicates (for a message's route).
     Seen { relay: String, id: EventId },
+    /// The same, from the message relays of an extra account (mailbox.rs).
+    Mail(PublicKey, Box<NetEvent>),
 }
 
-/// One stream for both clients.
-pub fn events() -> impl Stream<Item = NetEvent> {
-    let n = net();
-    let map = |note: ClientNotification| match note {
+fn net_event(note: ClientNotification) -> Option<NetEvent> {
+    match note {
         ClientNotification::Event { relay_url, subscription_id, event } => {
             let relay = groups::normalize_relay(relay_url.as_str()).unwrap_or_else(|| relay_url.to_string());
             Some(NetEvent::Event { relay, sub: subscription_id, event })
@@ -298,12 +301,134 @@ pub fn events() -> impl Stream<Item = NetEvent> {
             _ => None,
         },
         ClientNotification::Shutdown => None,
-    };
+    }
+}
+
+/// One stream for all clients.
+pub fn events() -> impl Stream<Item = NetEvent> {
+    let n = net();
     let all = stream::select(stream::select(n.general.notifications(), n.groups.notifications()), n.dm.notifications());
-    all.filter_map(move |note| {
-        let out = map(note);
+    let main = all.filter_map(|note| {
+        let out = net_event(note);
         async move { out }
+    });
+    // The extra accounts come and go: their events arrive over one channel.
+    let extra = stream::unfold(n.mail_events.subscribe(), |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => return Some((event, rx)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => crate::console::warn("mail", format!("{n} events of extra accounts were dropped")),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    stream::select(main, extra)
+}
+
+/* ------------------------------------------------------------------ */
+/* Extra accounts, for private messages only (mailbox.rs)              */
+/* ------------------------------------------------------------------ */
+
+/// Whose key and connections: None = the main account.
+pub type Who = Option<PublicKey>;
+
+/// An extra account: its key and connections of its own. Relays remember a
+/// NIP-42 login per connection, so a shared one would tie the accounts together.
+struct MailAccount {
+    signer: Signer,
+    client: Client,
+    forward: tokio::task::JoinHandle<()>,
+}
+
+/// What signing in an extra account finds out.
+#[derive(Debug, Clone, Default)]
+pub struct MailInfo {
+    pub inbox: Vec<String>,
+    pub read_relays: Vec<String>,
+    pub profile: Option<Metadata>,
+}
+
+fn signer_for(who: Who) -> Result<(Signer, PublicKey), String> {
+    match who {
+        None => signer(),
+        Some(p) => net().mail.read().unwrap().get(&p).map(|m| (m.signer.clone(), p)).ok_or_else(|| "this account is not signed in".to_string()),
+    }
+}
+
+fn dm_client(who: Who) -> Result<Client, String> {
+    match who {
+        None => Ok(net().dm.clone()),
+        Some(p) => net().mail.read().unwrap().get(&p).map(|m| m.client.clone()).ok_or_else(|| "this account is not signed in".to_string()),
+    }
+}
+
+/// Signs in an account for messages only, next to the main one.
+pub async fn open_mailbox(who: PublicKey, saved: crate::store::SavedAccount) -> Result<MailInfo, String> {
+    close_mailbox(who).await;
+    let signer = match saved {
+        crate::store::SavedAccount { bunker: Some(uri), client_secret: Some(client_secret), .. } => {
+            let (connect, pubkey, _) = connect_remote(RemoteLogin { uri, client_secret }, Duration::from_secs(45)).await?;
+            if pubkey != who {
+                return Err("the signer app answered for another account".into());
+            }
+            Signer::Remote(Arc::new(connect))
+        }
+        crate::store::SavedAccount { nsec: Some(nsec), .. } => {
+            let keys = Keys::parse(nsec.trim()).map_err(|e| e.to_string())?;
+            if keys.public_key() != who {
+                return Err("the saved key belongs to another account".into());
+            }
+            Signer::Local(keys)
+        }
+        _ => return Err("read-only account".into()),
+    };
+    let auth = SharedAuth(Arc::new(RwLock::new(Some((signer.clone(), who)))));
+    let client = builder().authenticator(auth).build();
+    let (mut notes, to) = (Box::pin(client.notifications()), net().mail_events.clone());
+    let forward = tokio::spawn(async move {
+        while let Some(note) = notes.next().await {
+            if let Some(event) = net_event(note) {
+                let _ = to.send(NetEvent::Mail(who, Box::new(event)));
+            }
+        }
+    });
+    net().mail.write().unwrap().insert(who, MailAccount { signer, client, forward });
+    // Its profile and relay lists are public: asked over the ordinary relays.
+    let general = &net().general;
+    let start = bootstrap();
+    ensure(general, &start).await;
+    let filter = Filter::new().author(who).kinds([Kind::Metadata, Kind::RelayList, Kind::Custom(DM_INBOX)]);
+    let mut found = fetch(general, &start, filter.clone()).await;
+    let own: Vec<String> = newest(&found, Kind::RelayList).map(|e| relay_list(e, "write")).unwrap_or_default().into_iter().filter(|r| !start.contains(r)).take(4).collect();
+    if !own.is_empty() {
+        ensure(general, &own).await;
+        found.extend(fetch(general, &own, filter).await);
+    }
+    Ok(MailInfo {
+        inbox: newest(&found, Kind::Custom(DM_INBOX)).map(inbox_relays).unwrap_or_default(),
+        read_relays: newest(&found, Kind::RelayList).map(|e| relay_list(e, "read")).unwrap_or_default().into_iter().take(4).collect(),
+        profile: newest(&found, Kind::Metadata).and_then(|e| Metadata::from_json(&e.content).ok()),
     })
+}
+
+/// Signs an extra account out: its connections close.
+pub async fn close_mailbox(who: PublicKey) {
+    let old = net().mail.write().unwrap().remove(&who);
+    if let Some(m) = old {
+        m.forward.abort();
+        m.client.shutdown().await;
+        if let Signer::Remote(connect) = m.signer
+            && let Ok(c) = Arc::try_unwrap(connect)
+        {
+            c.shutdown().await;
+        }
+    }
+}
+
+/// "npub1abcd…wxyz" for logs.
+pub fn short(p: &PublicKey) -> String {
+    let n = p.to_bech32().unwrap_or_default();
+    if n.len() > 16 { format!("{}…{}", &n[..10], &n[n.len() - 4..]) } else { n }
 }
 
 /* ------------------------------------------------------------------ */
@@ -347,6 +472,10 @@ pub fn logout() {
 pub async fn reset() {
     logout();
     let n = net();
+    let extra: Vec<PublicKey> = n.mail.read().unwrap().keys().copied().collect();
+    for who in extra {
+        close_mailbox(who).await;
+    }
     let _ = n.general.remove_all_relays().force().await;
     let _ = n.groups.remove_all_relays().force().await;
     let _ = n.dm.remove_all_relays().force().await;
@@ -414,6 +543,13 @@ fn url_encode(s: &str) -> String {
 /// `wait`), then returns the session and a bunker:// link to reconnect with
 /// next time without asking again.
 pub async fn login_remote(login: RemoteLogin, wait: Duration) -> Result<(Session, RemoteLogin), String> {
+    let (connect, pubkey, again) = connect_remote(login, wait).await?;
+    *net().keys.write().unwrap() = Some((Signer::Remote(Arc::new(connect)), pubkey));
+    Ok((Session { pubkey, can_sign: true }, again))
+}
+
+/// The connection to a signer app, whose account it signs for, and the link for next time.
+async fn connect_remote(login: RemoteLogin, wait: Duration) -> Result<(NostrConnect, PublicKey, RemoteLogin), String> {
     let uri = NostrConnectUri::parse(login.uri.trim()).map_err(|e| e.to_string())?;
     let (secret, all_relays) = match &uri {
         NostrConnectUri::Bunker { secret, relays, .. } => (secret.clone(), relays.clone()),
@@ -432,8 +568,7 @@ pub async fn login_remote(login: RemoteLogin, wait: Duration) -> Result<(Session
         }
         _ => login.uri.clone(),
     };
-    *net().keys.write().unwrap() = Some((Signer::Remote(Arc::new(connect)), pubkey));
-    Ok((Session { pubkey, can_sign: true }, RemoteLogin { uri: again, client_secret: login.client_secret }))
+    Ok((connect, pubkey, RemoteLogin { uri: again, client_secret: login.client_secret }))
 }
 
 /// Leaves out relays that cannot even be reached: nostr-sdk waits up to 10 s
@@ -880,8 +1015,11 @@ pub async fn fetch_nip(num: u32) -> Result<String, String> {
 
 /// Signs and sends to the ordinary relays (bootstrap and the account's own).
 pub async fn publish_general(builder: EventBuilder) -> Result<Event, String> {
+    send_general(sign(builder).await?).await
+}
+
+async fn send_general(event: Event) -> Result<Event, String> {
     let n = net();
-    let event = sign(builder).await?;
     let out = n.general.send_event(&event).await.map_err(|e| e.to_string())?;
     if out.success.is_empty() {
         return Err(out.failed.into_values().next().unwrap_or_else(|| "no relay accepted it".into()));
@@ -1124,29 +1262,35 @@ pub fn is_dm_kind(kind: Kind) -> bool {
 /// Gift wraps and old DMs for me, live. Gift wraps carry a random time up to
 /// two days back, so there is no "since": the newest 500 instead (more and
 /// many relays refuse the whole request: "blocked: limit too high").
-pub async fn watch_dms(relays: Vec<String>, me: PublicKey) -> Result<SubscriptionId, String> {
-    let client = &net().dm;
+pub async fn watch_dms(who: Who, relays: Vec<String>, me: PublicKey) -> Result<SubscriptionId, String> {
+    let client = &dm_client(who)?;
     ensure(client, &relays).await;
-    let filters = vec![
+    let remote = matches!(signer_for(who), Ok((Signer::Remote(_), _)));
+    let mut filters = vec![
         // Through a signer app every message is two round trips to the phone.
-        Filter::new().kind(Kind::Custom(GIFT_WRAP)).pubkey(me).limit(if is_remote() { 150 } else { 500 }),
+        Filter::new().kind(Kind::Custom(GIFT_WRAP)).pubkey(me).limit(if remote { 150 } else { 500 }),
         Filter::new().kind(Kind::Custom(LEGACY_DM)).pubkey(me).limit(500),
         Filter::new().kind(Kind::Custom(LEGACY_DM)).author(me).limit(500),
-        // Call signals (offers, answers, hang-ups) from now on: they are ephemeral.
-        Filter::new().kind(Kind::Custom(crate::calls::SIGNAL_KIND)).pubkey(me).since(Timestamp::now()),
     ];
+    // Call signals (offers, answers, hang-ups) from now on: they are ephemeral.
+    // Calls are the main account's.
+    if who.is_none() {
+        filters.push(Filter::new().kind(Kind::Custom(crate::calls::SIGNAL_KIND)).pubkey(me).since(Timestamp::now()));
+    }
     let target: std::collections::HashMap<&str, Vec<Filter>> = relays.iter().map(|r| (r.as_str(), filters.clone())).collect();
     client.subscribe(target).await.map(|out| out.id().clone()).map_err(|e| e.to_string())
 }
 
-pub async fn unwatch_dms(id: SubscriptionId) {
-    let _ = net().dm.unsubscribe(&id).await;
+pub async fn unwatch_dms(who: Who, id: SubscriptionId) {
+    if let Ok(client) = dm_client(who) {
+        let _ = client.unsubscribe(&id).await;
+    }
 }
 
 /// Opens a gift wrap or an old DM. The seal's signer must be the message's
 /// author: otherwise anyone could put words in someone else's mouth.
-pub async fn open_dm(event: Event) -> Result<Dm, String> {
-    let (signer, me) = signer()?;
+pub async fn open_dm(who: Who, event: Event) -> Result<Dm, String> {
+    let (signer, me) = signer_for(who)?;
     match signer {
         Signer::Local(keys) => tokio::task::spawn_blocking(move || {
             // Local keys: no waiting anywhere, so run the future right here.
@@ -1342,8 +1486,8 @@ pub enum DmDraft {
 
 /// Builds a message (kind 14) or reaction (kind 7, NIP-25 inside NIP-17).
 /// Nothing is signed or sent yet: the UI shows the message at once.
-pub fn build_dm(peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), String> {
-    let (_, me) = signer()?;
+pub fn build_dm(who: Who, peer: PublicKey, draft: DmDraft) -> Result<(Dm, Outgoing), String> {
+    let (_, me) = signer_for(who)?;
     let p = Tag::custom("p", [peer.to_hex()]);
     let (builder, mut dm) = match draft {
         DmDraft::Text { text, emoji, reply_to } => {
@@ -1409,9 +1553,9 @@ pub struct DeliveryReport {
 /// means at least one of their relays took it. Sending again is harmless:
 /// the wraps are the same events. Every relay is asked on its own, so the
 /// report has each one's answer and time.
-pub async fn deliver_dm(mut out: Outgoing, my_relays: Vec<String>) -> (Outgoing, DeliveryReport, Result<(), String>) {
+pub async fn deliver_dm(who: Who, mut out: Outgoing, my_relays: Vec<String>) -> (Outgoing, DeliveryReport, Result<(), String>) {
     let mut report = DeliveryReport::default();
-    let res = deliver_inner(&mut out, my_relays, &mut report).await;
+    let res = deliver_inner(who, &mut out, my_relays, &mut report).await;
     (out, report, res)
 }
 
@@ -1431,10 +1575,13 @@ async fn send_each(client: &Client, relays: &[String], event: &Event) -> Vec<Hop
     futures::future::join_all(jobs).await
 }
 
-async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>, report: &mut DeliveryReport) -> Result<(), String> {
-    let n = net();
+async fn deliver_inner(who: Who, out: &mut Outgoing, my_relays: Vec<String>, report: &mut DeliveryReport) -> Result<(), String> {
+    let client = dm_client(who)?;
     if out.wraps.is_none() {
-        let (signer, me) = signer()?;
+        let (signer, me) = signer_for(who)?;
+        if me != out.rumor.pubkey {
+            return Err("this message was written by another account".into());
+        }
         let for_peer = GiftWrapBuilder::new(out.peer, out.rumor.clone()).finalize_async(&signer).await.map_err(|e| e.to_string())?;
         let for_me = GiftWrapBuilder::new(me, out.rumor.clone()).finalize_async(&signer).await.map_err(|e| e.to_string())?;
         out.wraps = Some((for_peer, for_me));
@@ -1454,7 +1601,7 @@ async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>, report: &mut 
         if wait > 0 {
             tokio::time::sleep(Duration::from_millis(wait)).await;
         }
-        let hops = send_each(&n.dm, &targets, &for_peer).await;
+        let hops = send_each(&client, &targets, &for_peer).await;
         for h in hops {
             report.to_peer.retain(|o| o.relay != h.relay);
             report.to_peer.push(h);
@@ -1469,7 +1616,7 @@ async fn deliver_inner(out: &mut Outgoing, my_relays: Vec<String>, report: &mut 
         let why = report.to_peer.iter().find_map(|h| h.error.clone()).unwrap_or_else(|| "no relay took the message".into());
         return Err(why);
     }
-    report.to_me = send_each(&n.dm, &my_relays, &for_me).await;
+    report.to_me = send_each(&client, &my_relays, &for_me).await;
     report.to_me.sort_by(|a, b| a.relay.cmp(&b.relay));
     Ok(())
 }
@@ -1735,8 +1882,8 @@ pub async fn share_gif(url: String, dim: Option<(u32, u32)>, x: Option<String>, 
 /// `false` = stopped (the text was cleared or a message went out).
 /// Returns the wraps' ids (my copy comes back from my inbox and is skipped by
 /// their ids, like ordinary messages).
-pub async fn send_typing(peer: PublicKey, on: bool, my_relays: Vec<String>) -> Result<Vec<EventId>, String> {
-    let (signer, me) = signer()?;
+pub async fn send_typing(who: Who, peer: PublicKey, on: bool, my_relays: Vec<String>) -> Result<Vec<EventId>, String> {
+    let (signer, me) = signer_for(who)?;
     let mut rumor = UnsignedEvent::new(
         me,
         Timestamp::now(),
@@ -1751,18 +1898,20 @@ pub async fn send_typing(peer: PublicKey, on: bool, my_relays: Vec<String>) -> R
     if theirs.is_empty() {
         theirs = bootstrap();
     }
-    let n = net();
-    ensure(&n.dm, &theirs).await;
-    let _ = n.dm.send_event(&for_peer).to(theirs.iter().map(String::as_str)).await;
-    ensure(&n.dm, &my_relays).await;
-    let _ = n.dm.send_event(&for_me).to(my_relays.iter().map(String::as_str)).await;
+    let client = dm_client(who)?;
+    ensure(&client, &theirs).await;
+    let _ = client.send_event(&for_peer).to(theirs.iter().map(String::as_str)).await;
+    ensure(&client, &my_relays).await;
+    let _ = client.send_event(&for_me).to(my_relays.iter().map(String::as_str)).await;
     Ok(vec![for_peer.id, for_me.id])
 }
 
 /// Publishes the account's DM inbox list (kind 10050).
-pub async fn setup_inbox(relays: Vec<String>) -> Result<Event, String> {
+pub async fn setup_inbox(who: Who, relays: Vec<String>) -> Result<Event, String> {
     let tags: Vec<Tag> = relays.iter().map(|r| Tag::custom("relay", [r.clone()])).collect();
-    publish_general(EventBuilder::new(Kind::Custom(DM_INBOX), "").tags(tags)).await
+    let (signer, _) = signer_for(who)?;
+    let event = EventBuilder::new(Kind::Custom(DM_INBOX), "").tags(tags).finalize_async(&signer).await.map_err(|e| e.to_string())?;
+    send_general(event).await
 }
 
 /* ------------------------------------------------------------------ */
@@ -2165,11 +2314,50 @@ pub async fn open_call_signal(event: Event) -> Result<(PublicKey, String), Strin
 }
 
 /// For the console: every relay of the three clients with its state.
+/// One set of connections, for the resource tile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    General,
+    Groups,
+    Messages,
+    Mail(PublicKey),
+}
+
+/// What went over a set of connections since the start (bytes).
+#[derive(Debug, Clone)]
+pub struct Traffic {
+    pub whose: Lane,
+    pub relays: usize,
+    pub connected: usize,
+    pub down: u64,
+    pub up: u64,
+}
+
+pub async fn traffic() -> Vec<Traffic> {
+    let n = net();
+    let mut clients = vec![(Lane::General, n.general.clone()), (Lane::Groups, n.groups.clone()), (Lane::Messages, n.dm.clone())];
+    clients.extend(n.mail.read().unwrap().iter().map(|(p, m)| (Lane::Mail(*p), m.client.clone())));
+    let mut out = Vec::new();
+    for (whose, client) in clients {
+        let mut t = Traffic { whose, relays: 0, connected: 0, down: 0, up: 0 };
+        for relay in client.relays().all().await.into_values() {
+            t.relays += 1;
+            t.connected += usize::from(relay.status() == RelayStatus::Connected);
+            t.down += relay.stats().bytes_received() as u64;
+            t.up += relay.stats().bytes_sent() as u64;
+        }
+        out.push(t);
+    }
+    out
+}
+
 pub async fn relay_report() -> Vec<String> {
     let n = net();
     let mut lines = vec![format!("  {:<34} {:<12} {:>7} {:>9} {:>9}  {}", "relay", "state", "ping", "down", "up", "ok/tries")];
     let mut unique: Vec<String> = Vec::new();
-    for (name, client) in [("general", &n.general), ("groups", &n.groups), ("dm", &n.dm)] {
+    let mut clients = vec![("general".to_string(), n.general.clone()), ("groups".into(), n.groups.clone()), ("dm".into(), n.dm.clone())];
+    clients.extend(n.mail.read().unwrap().iter().map(|(p, m)| (format!("dm {}", short(p)), m.client.clone())));
+    for (name, client) in clients {
         let relays = client.relays().all().await;
         lines.push(format!("[{name}] {} relays", relays.len()));
         let mut list: Vec<_> = relays.into_iter().collect();
@@ -2231,7 +2419,8 @@ pub async fn relay_report() -> Vec<String> {
 /// For the console: connect every relay again.
 pub async fn reconnect_all() -> Vec<String> {
     let n = net();
-    for client in [&n.general, &n.groups, &n.dm] {
+    let extra: Vec<Client> = n.mail.read().unwrap().values().map(|m| m.client.clone()).collect();
+    for client in [&n.general, &n.groups, &n.dm].into_iter().chain(&extra) {
         client.connect().await;
     }
     crate::console::info("net", "reconnect asked from the console");

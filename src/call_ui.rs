@@ -243,7 +243,7 @@ impl App {
                     }
                     if self.call.target.is_some() || self.call.incoming.is_some() {
                         let busy = serde_json::json!({"type": "busy", "call": call_id}).to_string();
-                        return Task::perform(net::send_call_signal(peer, busy, self.dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)));
+                        return Task::perform(net::send_call_signal(peer, busy, self.main_dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)));
                     }
                     let offer = v.get("sdp").and_then(|s| s.as_str()).unwrap_or("").to_string();
                     self.want(peer);
@@ -350,7 +350,7 @@ impl App {
 
     fn reject_call(&self, peer: PublicKey, call_id: String) -> Task<Message> {
         let json = serde_json::json!({"type": "reject", "call": call_id}).to_string();
-        Task::perform(net::send_call_signal(peer, json, self.dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)))
+        Task::perform(net::send_call_signal(peer, json, self.main_dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)))
     }
 
     /// The engine runs this direct call (I called, or took it and the servers are known).
@@ -418,7 +418,7 @@ impl App {
             }
             CallEvent::Signal { peer, json } => {
                 let Ok(peer) = PublicKey::from_hex(&peer) else { return Task::none() };
-                return Task::perform(net::send_call_signal(peer, json, self.dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)));
+                return Task::perform(net::send_call_signal(peer, json, self.main_dm_relays()), |r| Message::Call(CallMsg::SignalSent(r)));
             }
             CallEvent::Share(s) => return self.update_screen(crate::screen_ui::ScreenMsg::Event(s)),
             CallEvent::Error(e) => {
