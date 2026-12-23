@@ -562,15 +562,30 @@ impl Engine {
     ) {
         match image {
             #[cfg(feature = "image")]
-            Image::Raster { image, bounds, .. } => {
+            Image::Raster {
+                image,
+                bounds,
+                clip_bounds,
+            } => {
                 let physical_bounds = *bounds * _transformation;
 
-                if !_clip_bounds.intersects(&physical_bounds) {
+                // Fujin Air: an image is also cut to its own clip bounds (a
+                // "cover" picture is bigger than its frame), as on the GPU.
+                let Some(own_clip) =
+                    _clip_bounds.intersection(&(*clip_bounds * _transformation))
+                else {
+                    return;
+                };
+
+                if !own_clip.intersects(&physical_bounds) {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clipped = !physical_bounds.is_within(&own_clip);
+                if clipped {
+                    adjust_clip_mask(_clip_mask, own_clip);
+                }
+                let clip_mask = clipped.then_some(&*_clip_mask);
 
                 let center = physical_bounds.center();
                 let radians = f32::from(image.rotation);
@@ -590,17 +605,36 @@ impl Engine {
                     transform,
                     clip_mask,
                 );
+
+                if clipped {
+                    adjust_clip_mask(_clip_mask, _clip_bounds);
+                }
             }
             #[cfg(feature = "svg")]
-            Image::Vector { svg, bounds, .. } => {
+            Image::Vector {
+                svg,
+                bounds,
+                clip_bounds,
+            } => {
                 let physical_bounds = *bounds * _transformation;
 
-                if !_clip_bounds.intersects(&physical_bounds) {
+                // Fujin Air: an image is also cut to its own clip bounds (a
+                // "cover" picture is bigger than its frame), as on the GPU.
+                let Some(own_clip) =
+                    _clip_bounds.intersection(&(*clip_bounds * _transformation))
+                else {
+                    return;
+                };
+
+                if !own_clip.intersects(&physical_bounds) {
                     return;
                 }
 
-                let clip_mask = (!physical_bounds.is_within(&_clip_bounds))
-                    .then_some(_clip_mask as &_);
+                let clipped = !physical_bounds.is_within(&own_clip);
+                if clipped {
+                    adjust_clip_mask(_clip_mask, own_clip);
+                }
+                let clip_mask = clipped.then_some(&*_clip_mask);
 
                 let center = physical_bounds.center();
                 let radians = f32::from(svg.rotation);
@@ -620,6 +654,10 @@ impl Engine {
                     transform,
                     clip_mask,
                 );
+
+                if clipped {
+                    adjust_clip_mask(_clip_mask, _clip_bounds);
+                }
             }
             #[cfg(not(feature = "image"))]
             Image::Raster { .. } => {
