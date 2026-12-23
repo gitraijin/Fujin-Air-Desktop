@@ -11,6 +11,13 @@ calls = ["dep:livekit", "dep:cpal", "dep:nnnoiseless"]
 # Live streams, music, podcasts and videos in the app (GStreamer; needs
 # gstreamer1-devel and gstreamer1-plugins-base-devel to build).
 media = ["dep:gstreamer", "dep:gstreamer-app", "dep:gstreamer-video"]
+# Only for examples/share_probe.rs (screen sharing, tried out); Linux needs
+# extra linking for it, see there.
+share-probe = ["calls"]
+
+[[example]]
+name = "share_probe"
+required-features = ["share-probe"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -29,6 +36,8 @@ log = { version = "0.4", features = ["std"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced", "qr_code", "markdown", "canvas", "sysinfo"] }
+# The red night light in the software renderer (vendored, see below).
+iced_tiny_skia = "0.14"
 tiny-skia = "0.11"
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

@@ -2138,6 +2138,7 @@ dependencies = [
  "gstreamer-app",
  "gstreamer-video",
  "iced",
+ "iced_tiny_skia",
  "image",
  "ksni",
  "livekit",
