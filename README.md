@@ -4,9 +4,9 @@ A desktop client for Nostr: relay-based groups (NIP-29) like Discord, direct
 messages, feeds, live streams and music, the desktop sibling of the
 [Fujin Air](https://github.com/gitraijin/Fujin-Air) phone app. Written in Rust
 with [Iced](https://iced.rs) and [rust-nostr](https://github.com/rust-nostr/nostr);
-Linux first, Windows too. **Beta.**
+Linux first, Windows and macOS (Apple Silicon) too. **Beta.**
 
-Download: <https://raijinhub.com/fujin/#desktop> (Linux and Windows; the
+Download: <https://raijinhub.com/fujin/#desktop> (Linux, Windows and macOS; the
 checksums are in the PGP-signed `SHA256SUMS`).
 
 ## What it does
