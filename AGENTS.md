@@ -115,5 +115,5 @@ Closures braucht `move`.
   vor jedem `git commit`/`git push` den `raijin-git`-Skill laden.
 - Betriebliche Änderungen am App-Verhalten dokumentieren: neue Seite unter
   `~/claude/raijin-admin/handbook/content/fujin-desktop/` (nächste
-  fortlaufende Nummer, `_nav.json` ergänzen, Commit als Smith,
+  fortlaufende Nummer, `_nav.json` ergänzen, Commit als Smith (Claude: als Raider),
   Deploy: `scripts/deploy-handbook.sh`, `raijin-deploy`-Skill laden).
