@@ -835,7 +835,7 @@
  "joined the group": "がグループに参加しました",
  "keeps playing in the background": "バックグラウンドで再生を続けます",
  "key on this computer": "このコンピューター上の鍵",
- "language: en de es fr it pt ja zh ru el": "言語: en de es fr it pt ja zh ru el",
+ "language, e.g. lang hr": "言語（例：lang hr）",
  "last checked": "最終確認",
  "left the group": "がグループを退出しました",
  "light": "ライト",

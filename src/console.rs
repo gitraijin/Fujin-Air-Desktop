@@ -370,7 +370,7 @@ fn commands() -> [(&'static str, &'static str); 23] {
         ("version", tr("app version and system", "App-Version und System")),
         ("settings", tr("settings.json (secrets hidden)", "settings.json (Geheimnisse verborgen)")),
         ("theme <name>", tr("change the look (themes: list)", "Aussehen wechseln (themes: Liste)")),
-        ("lang <code>", tr("language: en de es fr it pt ja zh ru el", "Sprache: en de es fr it pt ja zh ru el")),
+        ("lang <code>", tr("language, e.g. lang hr", "Sprache, z. B. lang hr")),
         ("zoom <percent>", tr("zoom, e.g. zoom 125", "Zoom, z. B. zoom 125")),
         ("cache", tr("size of the picture cache", "Größe des Bilder-Caches")),
         ("cache clear", tr("delete the picture cache", "Bilder-Cache löschen")),

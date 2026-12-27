@@ -37,7 +37,7 @@ checksums are in the PGP-signed `SHA256SUMS`).
   AppIndicator extension (Fedora: `sudo dnf install
   gnome-shell-extension-appindicator`, log out and in, switch it on in
   Extensions). Without a tray, closing the window quits as before.
-- **More:** 18 themes, zoom, 10 languages, translation through your own
+- **More:** 18 themes, zoom, 21 languages, translation through your own
   LibreTranslate, a snipping tool with drawing, Blossom uploads,
   notifications, and a console (F12) with live logs, commands and add-ons.
 

@@ -85,6 +85,7 @@ pub fn main() -> iced::Result {
     }
     fonts::use_bitmap_emoji();
     fonts::use_real_serif();
+    fonts::use_variable_korean();
     // A daemon, not a one-window application: the window can close while
     // Fujin Air keeps running in the tray (Wayland cannot hide windows).
     iced::daemon(App::boot, App::step, App::view_window)

@@ -22,7 +22,7 @@ for f in sorted((root / 'src').rglob('*.rs')):
 (root / 'i18n' / 'source.json').write_text(json.dumps(pairs, ensure_ascii=False, indent=1, sort_keys=True) + '\n')
 print(len(pairs), 'texts')
 bad = 0
-for lang in ['es', 'fr', 'it', 'pt', 'ja', 'zh', 'ru', 'el']:
+for lang in 'es fr it pt nl sv pl cs hr ru uk el tr id vi ja ko zh hi'.split():
     p = root / 'i18n' / f'{lang}.json'
     have = json.loads(p.read_text()) if p.exists() else {}
     missing = [k for k in pairs if k not in have]

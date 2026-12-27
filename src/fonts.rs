@@ -110,9 +110,35 @@ pub fn rename_family(font: &[u8], family: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Fedora's Noto Sans CJK is a variable font that registers with one weight
+/// only, Thin. The text engine wants an exact match, skips it and takes Droid
+/// Sans Fallback, which has no Korean syllables: Korean fell apart into single
+/// letters. So the Korean face is registered with the app's weights as well.
+///
+/// Only the Korean one: harfrust 0.3.2 can take the width of glyphs
+/// 0x7F00–0x7FFF for 0 (its empty cache slots look like them), and some Han
+/// characters sit there, no Korean syllable does. For the same reason Droid
+/// comes first at each weight: Han and kana keep the font they had.
+pub fn use_variable_korean() {
+    let Ok(mut fonts) = font_system().write() else { return };
+    let db = fonts.raw().db_mut();
+    for (family, only) in [("Droid Sans Fallback", fontdb::Weight::NORMAL), ("Noto Sans CJK KR", fontdb::Weight::THIN)] {
+        let have: Vec<fontdb::FaceInfo> = db.faces().filter(|f| f.families.iter().any(|(n, _)| n == family)).cloned().collect();
+        // Several weights: separate files, nothing to do.
+        let [face] = have.as_slice() else { continue };
+        if face.weight != only {
+            continue;
+        }
+        for weight in [400, 600, 700].map(fontdb::Weight).into_iter().filter(|w| *w != only) {
+            db.push_face_info(fontdb::FaceInfo { weight, ..face.clone() });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::advanced::graphics::text::cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Weight};
 
     #[test]
     fn renamed_font_is_found_by_its_new_family() {
@@ -125,5 +151,29 @@ mod tests {
         let tables = u16_at(&renamed, 4).unwrap() as usize;
         let tags: Vec<&[u8]> = (0..tables).map(|i| &renamed[12 + i * 16..16 + i * 16]).collect();
         assert!(tags.contains(&b"CBDT".as_slice()) && tags.contains(&b"CBLC".as_slice()));
+    }
+
+    /// One glyph per syllable, and no two characters on top of each other
+    /// (whatever fonts this computer has; nothing to check without the font).
+    #[test]
+    fn korean_syllables_stay_whole() {
+        use_variable_korean();
+        let mut fonts = font_system().write().unwrap();
+        let raw = fonts.raw();
+        let has = |name: &str| raw.db().faces().any(|f| f.families.iter().any(|(n, _)| n == name));
+        if !has("Noto Sans CJK KR") {
+            return;
+        }
+        let texts: &[&str] = if has("Droid Sans Fallback") { &["한국어", "설정", "背景", "日本語"] } else { &["한국어", "설정"] };
+        for weight in [400, 600, 700] {
+            for text in texts {
+                let mut b = Buffer::new(raw, Metrics::new(16.0, 20.0));
+                b.set_text(raw, text, &Attrs::new().family(Family::Name("Manrope")).weight(Weight(weight)), Shaping::Advanced, None);
+                b.shape_until_scroll(raw, false);
+                let widths: Vec<f32> = b.layout_runs().flat_map(|r| r.glyphs.iter().map(|g| g.w).collect::<Vec<_>>()).collect();
+                assert_eq!(widths.len(), text.chars().count(), "{text} at {weight}: {widths:?}");
+                assert!(widths.iter().all(|w| *w > 8.0), "{text} at {weight}: {widths:?}");
+            }
+        }
     }
 }
