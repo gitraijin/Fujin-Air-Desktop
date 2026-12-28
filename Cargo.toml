@@ -28,7 +28,7 @@ gstreamer = { version = "0.25", optional = true }
 gstreamer-app = { version = "0.25", optional = true }
 gstreamer-video = { version = "0.25", optional = true }
 livekit = { version = "0.13", features = ["rustls-tls-webpki-roots"], optional = true }
-nnnoiseless = { version = "0.5", optional = true }
+nnnoiseless = { version = "0.5", optional = true, default-features = false }
 directories = "6"
 log = { version = "0.4", features = ["std"] }
 tracing = "0.1"
