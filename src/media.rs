@@ -449,3 +449,164 @@ pub async fn save_picture(url: String) -> Result<Option<String>, String> {
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     Ok(Some(path.display().to_string()))
 }
+
+/// A video being saved: how far it is, then how it ended.
+#[derive(Debug, Clone)]
+pub enum VideoSave {
+    /// 0 to 1, None while the size is unknown.
+    Progress(Option<f32>),
+    /// Where it lies now; Ok(None) = the dialog was cancelled.
+    Done(Result<Option<String>, String>),
+}
+
+/// Videos that are files. Playlists (live streams) and pages like YouTube are not.
+pub fn can_save_video(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    usable(url) && !path.ends_with(".m3u8") && !crate::feed::is_video_page(url)
+}
+
+/// The file name offered for a video.
+fn video_name(url: &str) -> String {
+    let name = url.split(['?', '#']).next().unwrap_or("").split("://").nth(1).and_then(|r| r.split_once('/')).map_or("", |(_, path)| path);
+    let name = name.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("video");
+    if name.contains('.') { name.to_string() } else { format!("{name}.mp4") }
+}
+
+/// Asks where, then downloads a video (see `fetch_video`). Dropping the stream stops it.
+pub fn save_video(url: String) -> impl futures::Stream<Item = VideoSave> {
+    iced::stream::channel(8, async move |mut out: futures::channel::mpsc::Sender<VideoSave>| {
+        use futures::SinkExt;
+        let result = match rfd::AsyncFileDialog::new().set_file_name(video_name(&url)).save_file().await {
+            Some(file) => {
+                let path = file.path().to_path_buf();
+                // A full queue only means the window is busy: that step is left out.
+                let mut steps = out.clone();
+                fetch_video(&url, &path, move |p| drop(steps.try_send(VideoSave::Progress(p)))).await.map(|()| Some(path.display().to_string()))
+            }
+            None => Ok(None),
+        };
+        let _ = out.send(VideoSave::Done(result)).await;
+    })
+}
+
+/// The unfinished file; gone with it when the download fails or is stopped.
+struct Part(PathBuf);
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Streams a file of any size to disk. It lies beside the target as "….part"
+/// until all of it is there, so a broken download never looks like a video
+/// and an older file of that name stays until then.
+async fn fetch_video(url: &str, path: &Path, mut progress: impl FnMut(Option<f32>)) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    /// Only silence counts as an error, not the length of a film.
+    const QUIET: Duration = Duration::from_secs(60);
+    const A_DAY: Duration = Duration::from_secs(24 * 3600);
+    let quiet = |_| "no answer from the server".to_string();
+
+    let request = http().get(url.trim()).timeout(A_DAY).send();
+    let mut response = tokio::time::timeout(QUIET, request).await.map_err(quiet)?.map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    if kind.starts_with("text/") || kind.contains("json") {
+        return Err(format!("not a video: {kind}"));
+    }
+    let total = response.content_length().filter(|n| *n > 0);
+
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    let part = Part(path.with_file_name(name));
+    let mut file = tokio::fs::File::create(&part.0).await.map_err(|e| e.to_string())?;
+    let (mut got, mut told) = (0u64, std::time::Instant::now());
+    while let Some(chunk) = tokio::time::timeout(QUIET, response.chunk()).await.map_err(quiet)?.map_err(|e| e.to_string())? {
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        got += chunk.len() as u64;
+        if told.elapsed() > Duration::from_millis(300) {
+            told = std::time::Instant::now();
+            progress(total.map(|t| (got as f64 / t as f64).min(1.0) as f32));
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    crate::resources::note_download(got as usize);
+    tokio::fs::rename(&part.0, path).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server for one request: the head, then the body in pieces with a pause between them.
+    async fn serve(head: &'static str, pieces: Vec<Vec<u8>>, pause_ms: u64) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            let _ = socket.write_all(head.as_bytes()).await;
+            for p in pieces {
+                let _ = socket.write_all(&p).await;
+                tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+            }
+        });
+        format!("http://{addr}/clip.mp4")
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fujin-video-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn saves_a_video_and_tells_how_far_it_is() {
+        let dir = folder("ok");
+        let url = serve("HTTP/1.1 200 OK\r\ncontent-type: video/mp4\r\ncontent-length: 4000\r\n\r\n", vec![vec![1; 1000], vec![2; 1000], vec![3; 2000]], 350).await;
+        let mut steps = Vec::new();
+        fetch_video(&url, &dir.join("a.mp4"), |p| steps.push(p.unwrap())).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("a.mp4")).unwrap(), [vec![1; 1000], vec![2; 1000], vec![3; 2000]].concat());
+        assert_eq!(files(&dir), ["a.mp4"]);
+        assert!(!steps.is_empty() && steps.is_sorted());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn leaves_nothing_behind_when_it_fails_or_is_stopped() {
+        let dir = folder("bad");
+        std::fs::write(dir.join("a.mp4"), "older").unwrap();
+        // Cut off half way, an error page, a missing file, stopped by the user.
+        let url = serve("HTTP/1.1 200 OK\r\ncontent-type: video/mp4\r\ncontent-length: 4000\r\n\r\n", vec![vec![1; 1000]], 0).await;
+        assert!(fetch_video(&url, &dir.join("a.mp4"), |_| {}).await.is_err());
+        let url = serve("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 2\r\n\r\n", vec![b"hi".to_vec()], 0).await;
+        assert!(fetch_video(&url, &dir.join("a.mp4"), |_| {}).await.unwrap_err().contains("not a video"));
+        let url = serve("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n", vec![], 0).await;
+        assert!(fetch_video(&url, &dir.join("a.mp4"), |_| {}).await.unwrap_err().contains("404"));
+        let url = serve("HTTP/1.1 200 OK\r\ncontent-type: video/mp4\r\ncontent-length: 4000\r\n\r\n", vec![vec![1; 1000], vec![]], 3000).await;
+        let target = dir.join("a.mp4");
+        assert!(tokio::time::timeout(Duration::from_millis(600), fetch_video(&url, &target, |_| {})).await.is_err());
+        assert_eq!(files(&dir), ["a.mp4"]);
+        assert_eq!(std::fs::read(dir.join("a.mp4")).unwrap(), b"older");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names_and_kinds() {
+        assert_eq!(video_name("https://x.org/a/b.webm?y=1"), "b.webm");
+        assert_eq!(video_name("https://x.org/abc"), "abc.mp4");
+        assert_eq!(video_name("https://x.org"), "video.mp4");
+        assert!(can_save_video("https://x.org/a.mp4"));
+        assert!(!can_save_video("https://x.org/live.m3u8?token=1"));
+        assert!(!can_save_video("https://www.youtube.com/watch?v=abc"));
+    }
+}

@@ -348,6 +348,8 @@ struct App {
     zoom_toast: Option<std::time::Instant>,
     /// A short message at the top for a few seconds (call ended, errors).
     toast: Option<(String, std::time::Instant)>,
+    /// Videos being saved: how far (None: unknown) and the handle that stops it.
+    video_saves: HashMap<String, (Option<f32>, iced::task::Handle)>,
     /// When the page, dialog, menu, toast and floating video last appeared
     /// (see anim.rs).
     anim_page: Option<std::time::Instant>,
@@ -935,6 +937,9 @@ enum Message {
     /// Save a picture or GIF as a file (asks where).
     SavePicture(String),
     PictureSaved(Result<Option<String>, String>),
+    /// Save a video as a file (asks where); stops it while it runs.
+    SaveVideo(String),
+    VideoSave(String, media::VideoSave),
     /// Opens the zap dialog for a profile with a lightning address.
     Zap(PublicKey),
     ZapAmount(String),
@@ -3172,6 +3177,26 @@ impl App {
             Message::NotifWatched(id) => self.ui.notif_sub = id,
             Message::RevealKey(on) => self.ui_reveal_key = on,
             Message::SavePicture(url) => return Task::perform(media::save_picture(url), Message::PictureSaved),
+            Message::SaveVideo(url) => {
+                if let Some((_, handle)) = self.video_saves.remove(&url) {
+                    handle.abort();
+                    self.toast = Some((tr("Saving stopped.", "Speichern abgebrochen.").into(), std::time::Instant::now()));
+                    return Task::none();
+                }
+                let key = url.clone();
+                let (task, handle) = Task::run(media::save_video(player::demo_url(&url)), move |step| Message::VideoSave(key.clone(), step)).abortable();
+                self.video_saves.insert(url, (None, handle));
+                return task;
+            }
+            Message::VideoSave(url, media::VideoSave::Progress(p)) => {
+                if let Some(save) = self.video_saves.get_mut(&url) {
+                    save.0 = p;
+                }
+            }
+            Message::VideoSave(url, media::VideoSave::Done(res)) => {
+                self.video_saves.remove(&url);
+                return Task::done(Message::PictureSaved(res));
+            }
             Message::PictureSaved(res) => {
                 let msg = match res {
                     Ok(Some(path)) => format!("💾 {} {path}", tr("Saved to", "Gespeichert unter")),
@@ -6898,7 +6923,12 @@ impl App {
     }
 
     fn video_card<'a>(&'a self, note: &Event, url: String) -> Element<'a, Message> {
-        let card = self.video_card_inner(note, url.clone());
+        let mut card = self.video_card_inner(note, url.clone());
+        if media::can_save_video(&url) {
+            // In the corner of the picture, above its click.
+            let save = container(self.save_video_button(&url, 16.0, iced::Color::WHITE)).style(|_: &Theme| style::chip_solid(iced::Color { a: 0.55, ..iced::Color::BLACK }));
+            card = iced::widget::stack![card, container(save).width(Length::Fill).align_x(Alignment::End).padding(8)].into();
+        }
         if !player::AVAILABLE && feed::youtube_id(&url).is_none() {
             return card;
         }
@@ -6909,6 +6939,18 @@ impl App {
         })
         .on_hide(Message::VideoSeen(url, false))
         .into()
+    }
+
+    /// Saves a video as a file; while it runs: how far it is, a click stops it.
+    pub fn save_video_button<'a>(&self, url: &str, size: f32, color: iced::Color) -> Element<'a, Message> {
+        let (face, tip): (Element<'a, Message>, _) = match self.video_saves.get(url) {
+            None => (icons::line_in(Line::Save, size, color), tr("Save video", "Video speichern")),
+            Some((p, _)) => {
+                let far = p.map_or("…".to_string(), |p| format!("{:.0} %", p * 100.0));
+                (text(format!("{far} ×")).size(12).color(color).font(style::MANROPE_BOLD).into(), tr("Saving the video. Click: stop", "Video wird gespeichert. Klick: abbrechen"))
+            }
+        };
+        ui::tip_below(button(face).padding([4, 7]).style(style::icon_button).on_press(Message::SaveVideo(url.to_string())).into(), tip.to_string())
     }
 
     fn video_card_inner<'a>(&'a self, note: &Event, url: String) -> Element<'a, Message> {

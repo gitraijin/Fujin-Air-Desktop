@@ -1166,6 +1166,9 @@ impl App {
                 ),
             );
         }
+        if !live && s.video && crate::media::can_save_video(&t.url) {
+            buttons = buttons.push(self.save_video_button(&t.url, if compact { 16.0 } else { 20.0 }, fg));
+        }
         if !compact {
             let vol = self.media.volume.unwrap_or(1.0);
             buttons = buttons
